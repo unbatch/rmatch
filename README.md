@@ -1,6 +1,6 @@
-# rmatch
+<p align="center"><img src="docs/assets/banner.png" alt="rmatch"></p>
 
-<p>
+<p align="center">
   <a href="https://github.com/unbatch/rmatch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/unbatch/rmatch/ci.yml?branch=main&label=ci&style=flat-square&labelColor=101418" alt="CI"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.1.0-ff5a1f?style=flat-square&labelColor=101418" alt="Release v0.1.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-ff5a1f?style=flat-square&labelColor=101418" alt="Rust 1.100+"></a>

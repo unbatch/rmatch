@@ -1,4 +1,4 @@
-# `rmatch` Documentation
+<p align="center"><img src="assets/banner.png" alt="rmatch"></p>
 
 `rmatch` is a single-binary Rust Entity Resolution & Record Linkage engine implementing Fellegi-Sunter probabilistic linkage, Multi-Pass Semi-Supervised Expectation-Maximization (EM), Term Frequency (TF) adjustments, Anti-Chaining Correlation Clustering, Golden Record survivorship, and sub-millisecond read-only real-time matching over a single memory-mapped `RMATCH01` file.
 
