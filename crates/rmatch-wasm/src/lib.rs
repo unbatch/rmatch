@@ -6,11 +6,16 @@
 //! - Open an immutable `RMATCH01` byte buffer (`WasmRmatchIndex`) for sub-millisecond client-side
 //!   entity matching with Waterfall explainability.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use rmatch_core::index::{RmatchIndex, VerifyMode};
-use rmatch_core::model::ModelSpec;
+use rmatch_core::model::{LinkMode, ModelSpec};
 use rmatch_core::normalize::{NormalizeMode, normalize_value, validate_iin_bin};
 use rmatch_core::pipeline::{RunOptions, run_resolution_with_norm, top_clusters_from_table};
-use rmatch_core::scoring::{EmConfig, NormalizedColumns, parse_record_json_map, train_em_with_norm};
+use rmatch_core::scoring::{
+    EmConfig, NormalizedColumns, explain_record_maps_tf, parse_record_json_map, train_em_with_norm,
+};
 use rmatch_core::storage::{ClusterId, RecordTable};
 use wasm_bindgen::prelude::*;
 
@@ -26,6 +31,7 @@ pub fn dedupe_csv_json(csv_text: &str, model_toml: &str, run_em: bool) -> Result
     let id_col = parsed_model.as_ref().and_then(|m| m.id_column.as_deref());
     let table = parse_csv_to_table(csv_text, id_col).map_err(|e| JsValue::from_str(&e))?;
     let mut model = parsed_model.unwrap_or_else(|| ModelSpec::auto_from_columns(table.column_names()));
+    model.link_mode = LinkMode::Dedupe;
     model.validate().map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     let norm_cols = NormalizedColumns::build(&table, &model);
@@ -60,11 +66,47 @@ pub fn dedupe_csv_json(csv_text: &str, model_toml: &str, run_em: bool) -> Result
         "waterfalls": out.sample_waterfalls,
         "golden_records": out.golden_records,
         "golden_csv": golden_csv,
+        "diagnostics": model.diagnostics(),
     });
     serde_json::to_string(&payload).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-/// Normalize text in the browser using any `rmatch` normalizer (`kz_ru_lat`, `opf_strip`, `phonetic`, `name_tokens`, `phone`, `date`, `iin_bin`).
+fn resolve_preset(name: &str) -> Result<ModelSpec, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "person_global" | "person" => Ok(ModelSpec::default_person_global()),
+        "person_kz" | "kz" => Ok(ModelSpec::default_person_kz()),
+        "company" | "org" | "organization" => Ok(ModelSpec::default_company()),
+        "product" | "sku" => Ok(ModelSpec::default_product()),
+        other => {
+            Err(format!("unknown preset '{other}': expected 'person_global', 'person_kz', 'company', or 'product'"))
+        }
+    }
+}
+
+/// Return a built-in domain preset model as JSON (`person_global`, `person_kz`, `company`, `product`).
+#[wasm_bindgen]
+pub fn preset_model_json(name: &str) -> Result<String, JsValue> {
+    let spec = resolve_preset(name).map_err(|e| JsValue::from_str(&e))?;
+    spec.to_json_string().map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Return a built-in domain preset model as TOML (`person_global`, `person_kz`, `company`, `product`).
+#[wasm_bindgen]
+pub fn preset_model_toml(name: &str) -> Result<String, JsValue> {
+    let spec = resolve_preset(name).map_err(|e| JsValue::from_str(&e))?;
+    spec.to_toml_string().map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Validate a `model.toml` string and return `ModelSpec::diagnostics()` as a JSON array of strings.
+#[wasm_bindgen]
+pub fn model_diagnostics_json(model_toml: &str) -> Result<String, JsValue> {
+    let spec = ModelSpec::from_toml_str(model_toml).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&spec.diagnostics()).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Normalize text in the browser using any `rmatch` normalizer (`none`, `lower_trim`, `ascii_fold`,
+/// `kz_ru_lat`, `opf_strip`, `phonetic`, `name_tokens`, `phone`, `date`, `iin_bin`, `email`,
+/// `id_alnum`, `alias_kz_ru_lat`).
 #[wasm_bindgen]
 pub fn normalize_text(mode: &str, input: &str) -> Result<String, JsValue> {
     let m = match mode.trim().to_ascii_lowercase().as_str() {
@@ -105,11 +147,11 @@ pub struct WasmRmatchIndex {
 
 #[wasm_bindgen]
 impl WasmRmatchIndex {
-    /// Open an `RMATCH01` byte buffer with optional full CRC32C verification.
+    /// Open an `RMATCH01` byte buffer with optional full CRC32C verification (zero extra section copies).
     #[wasm_bindgen(constructor)]
     pub fn from_bytes(bytes: &[u8], verify_full: bool) -> Result<Self, JsValue> {
         let mode = if verify_full { VerifyMode::Full } else { VerifyMode::Structural };
-        let inner = RmatchIndex::open_bytes(bytes, mode).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let inner = RmatchIndex::open_shared(Arc::from(bytes), mode).map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -125,14 +167,77 @@ impl WasmRmatchIndex {
         self.inner.cluster_count() as u32
     }
 
+    /// Return provenance, model metadata, and cluster summary JSON.
+    pub fn stats_json(&self) -> Result<String, JsValue> {
+        let obj = serde_json::json!({
+            "provenance": self.inner.provenance,
+            "model_name": self.inner.model.name,
+            "columns": self.inner.column_names,
+            "sources": self.inner.source_names,
+            "cluster_summary": self.inner.metadata.cluster_summary,
+        });
+        serde_json::to_string(&obj).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     /// Match an incoming JSON record string against the loaded `RMATCH01` index.
     pub fn match_json(&self, query_json: &str, top_k: usize, min_prob: f64) -> Result<String, JsValue> {
+        self.match_grouped_json(query_json, top_k, min_prob, false)
+    }
+
+    /// Match an incoming JSON record string with optional cluster-level hit deduplication.
+    pub fn match_grouped_json(
+        &self,
+        query_json: &str,
+        top_k: usize,
+        min_prob: f64,
+        group_by_cluster: bool,
+    ) -> Result<String, JsValue> {
         if !min_prob.is_finite() {
             return Err(JsValue::from_str("min_prob must be finite"));
         }
         let query = parse_record_json_map(query_json).map_err(|e| JsValue::from_str(&e))?;
-        let resp = self.inner.match_record(&query, top_k.clamp(1, 10_000), min_prob.clamp(0.0, 1.0));
+        let resp =
+            self.inner.match_record_grouped(&query, top_k.min(10_000), min_prob.clamp(0.0, 1.0), group_by_cluster);
         serde_json::to_string(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Return the largest resolved entity clusters as JSON.
+    pub fn top_clusters_json(&self, limit: usize, min_size: usize) -> Result<String, JsValue> {
+        let clusters = self.inner.top_clusters(limit.min(10_000), min_size.max(1));
+        serde_json::to_string(&clusters).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Return Waterfall explanation JSON for two indexed record keys or IDs.
+    pub fn explain_ids_json(&self, left_key: &str, right_key: &str) -> Result<String, JsValue> {
+        let lid = self
+            .inner
+            .resolve_key(left_key)
+            .ok_or_else(|| JsValue::from_str(&format!("left_key '{left_key}' not found")))?;
+        let rid = self
+            .inner
+            .resolve_key(right_key)
+            .ok_or_else(|| JsValue::from_str(&format!("right_key '{right_key}' not found")))?;
+        let expl = self.inner.explain_ids(lid, rid).ok_or_else(|| JsValue::from_str("record id out of range"))?;
+        serde_json::to_string(&expl).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Return Waterfall explanation JSON for two inline records using this index's model and TF table.
+    pub fn explain_records_json(&self, left_json: &str, right_json: &str) -> Result<String, JsValue> {
+        let ma = parse_record_json_map(left_json).map_err(|e| JsValue::from_str(&e))?;
+        let mb = parse_record_json_map(right_json).map_err(|e| JsValue::from_str(&e))?;
+        let tf_refs = self.inner.tf_col_refs();
+        let expl = explain_record_maps_tf(&self.inner.model, &tf_refs, "record_a", &ma, "record_b", &mb);
+        serde_json::to_string(&expl).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Fetch an indexed source record and its cluster membership by key or numeric ID.
+    pub fn get_entity_json(&self, key_or_id: &str) -> Result<String, JsValue> {
+        let rid = self
+            .inner
+            .resolve_key(key_or_id)
+            .ok_or_else(|| JsValue::from_str(&format!("entity '{key_or_id}' not found")))?;
+        let view = self.inner.get_entity(rid).ok_or_else(|| JsValue::from_str("entity out of range"))?;
+        serde_json::to_string(&view).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Inspect a resolved cluster by `cluster_id`.
@@ -142,6 +247,37 @@ impl WasmRmatchIndex {
             .get_cluster(ClusterId(cluster_id))
             .ok_or_else(|| JsValue::from_str(&format!("cluster {cluster_id} not found")))?;
         serde_json::to_string(&view).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}
+
+fn disambiguate_column_names(columns: &mut [String]) {
+    let mut reserved: HashSet<String> = columns.iter().cloned().collect();
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(columns.len());
+    for col in columns.iter_mut() {
+        if col.is_empty() {
+            let mut idx = 1usize;
+            let mut cand = format!("col_{idx}");
+            while !reserved.insert(cand.clone()) {
+                idx += 1;
+                cand = format!("col_{idx}");
+            }
+            seen.insert(cand.clone(), 1);
+            *col = cand;
+            continue;
+        }
+        let count = seen.entry(col.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            let base = col.clone();
+            let mut suffix = *count;
+            let mut cand = format!("{base}_{suffix}");
+            while !reserved.insert(cand.clone()) {
+                suffix += 1;
+                cand = format!("{base}_{suffix}");
+            }
+            seen.insert(cand.clone(), 1);
+            *col = cand;
+        }
     }
 }
 
@@ -182,6 +318,9 @@ fn parse_csv_to_table(input: &str, id_column: Option<&str>) -> Result<RecordTabl
             field.push(ch);
         }
     }
+    if in_quotes {
+        return Err("CSV contains an unclosed quoted field at EOF".to_string());
+    }
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
         rows.push(row);
@@ -189,10 +328,11 @@ fn parse_csv_to_table(input: &str, id_column: Option<&str>) -> Result<RecordTabl
     let Some(header) = rows.first() else {
         return Err("empty CSV input".to_string());
     };
-    let columns: Vec<String> = header.iter().map(|s| s.trim().to_string()).collect();
-    if columns.is_empty() {
-        return Err("CSV header has no columns".to_string());
+    let mut columns: Vec<String> = header.iter().map(|s| s.trim().to_string()).collect();
+    if columns.is_empty() || columns.iter().all(String::is_empty) {
+        return Err("CSV header has no non-empty column names".to_string());
     }
+    disambiguate_column_names(&mut columns);
     let id_col = id_column.and_then(|name| columns.iter().position(|c| c == name)).or_else(|| {
         columns.iter().position(|c| matches!(c.to_ascii_lowercase().as_str(), "id" | "record_id" | "rec_id"))
     });
@@ -220,9 +360,23 @@ fn parse_csv_to_table(input: &str, id_column: Option<&str>) -> Result<RecordTabl
 
 fn format_golden_csv(columns: &[String], golden: &[rmatch_core::cluster::GoldenRecord]) -> String {
     use std::fmt::Write as _;
+    let mut used: HashSet<String> =
+        ["cluster_id", "member_count", "confidence"].into_iter().map(String::from).collect();
+    let mut header_cols = Vec::with_capacity(columns.len());
+    for c in columns {
+        let mut cand = if used.contains(c) { format!("attr_{c}") } else { c.clone() };
+        let mut n = 2usize;
+        while used.contains(&cand) {
+            cand = format!("attr_{c}_{n}");
+            n += 1;
+        }
+        used.insert(cand.clone());
+        header_cols.push(cand);
+    }
+
     let mut out = String::new();
     out.push_str("cluster_id,member_count,confidence");
-    for c in columns {
+    for c in &header_cols {
         let _ = write!(out, ",{}", csv_esc(c));
     }
     out.push('\n');
@@ -252,8 +406,8 @@ mod tests {
     #[test]
     fn wasm_csv_dedupe_logic_works_on_native_test_runner() {
         let csv = "id,name,iin_bin,phone,city\n\
-                   1,Нұрлан Ахметов,900514300123,+7 701 555 12 34,Астана\n\
-                   2,Nurlan Akhmetov,900514300123,87015551234,Astana\n\
+                   1,Нұрлан Ахметов,900514300121,+7 701 555 12 34,Астана\n\
+                   2,Nurlan Akhmetov,900514300121,87015551234,Astana\n\
                    3,Алия Серикова,880220400551,+7 702 111 22 33,Алматы\n";
         let table = parse_csv_to_table(csv, Some("id")).unwrap();
         assert_eq!(table.len(), 3);
@@ -264,12 +418,22 @@ mod tests {
         assert_eq!(top_clusters_from_table(&table, &res.clusters, 10, 2).len(), 1);
         assert_eq!(csv_esc("line1\rline2"), "\"line1\rline2\"");
 
-        // Also test RMATCH01 open_bytes + match_record with mixed scalar JSON parsing
+        // Unclosed quote, empty header, duplicate column disambiguation
+        assert!(parse_csv_to_table("id,name\n1,\"unclosed", Some("id")).is_err());
+        assert!(parse_csv_to_table(",,\n1,2,3\n", None).is_err());
+        let dup = parse_csv_to_table("id,name,name\n1,A,B\n", Some("id")).unwrap();
+        assert_eq!(dup.column_names(), &["id", "name", "name_2"]);
+
+        // Also test RMATCH01 open_shared + match_record_grouped + top_k=0 + presets
         let idx = RmatchIndex::build("wasm_test", &table, &model, &res.clusters, res.blocking_stats);
         let bytes = idx.to_bytes().unwrap();
-        let opened = RmatchIndex::open_bytes(&bytes, VerifyMode::Full).unwrap();
+        let opened = RmatchIndex::open_shared(Arc::from(bytes.as_slice()), VerifyMode::Full).unwrap();
         let q = parse_record_json_map(r#"{"name":"NURLAN AHMETOV","phone":87015551234,"iin_bin":null}"#).unwrap();
-        let m = opened.match_record(&q, 5, 0.5);
-        assert!(!m.hits.is_empty());
+        let m = opened.match_record_grouped(&q, 5, 0.5, true);
+        assert_eq!(m.hits.len(), 1);
+        let m0 = opened.match_record_grouped(&q, 0, 0.0, true);
+        assert!(m0.hits.is_empty());
+        assert!(resolve_preset("company").is_ok());
+        assert!(resolve_preset("invalid").is_err());
     }
 }

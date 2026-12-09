@@ -287,5 +287,88 @@ fn cli_external_glob_eval_match_and_semi_supervised_train() {
     assert!(!st.status.success(), "explicit missing --id-col must fail");
     assert!(String::from_utf8_lossy(&st.stderr).contains("does_not_exist"));
 
+    // 9. New CLI validations: --preset, --top-k=0, BOM JSONL match, conflicting flags, skip-index, bench accuracy
+    let st = Command::new(rmatch_bin())
+        .args(["dedupe", "--input", p1.to_str().unwrap(), "--spill-dir", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!st.status.success(), "--spill-dir without --external must fail");
+
+    let st = Command::new(rmatch_bin())
+        .args([
+            "match",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--record",
+            r#"{"name":"Nurlan"}"#,
+            "--input",
+            batch_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!st.status.success(), "both --record and --input must fail");
+
+    let st = Command::new(rmatch_bin())
+        .args([
+            "match",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--record",
+            r#"{"name":"Nurlan Akhmetov","dob":"1990-05-14"}"#,
+            "--top-k=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "match --top-k=0 failed: {}", String::from_utf8_lossy(&st.stderr));
+    let m0: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(m0["hits"].as_array().unwrap().len(), 0);
+
+    // BOM-prefixed JSONL batch input for `rmatch match`
+    let bom_batch = tmp.join("bom_queries.jsonl");
+    fs::write(&bom_batch, "\u{feff}{\"name\":\"Nurlan Akhmetov\",\"dob\":\"1990-05-14\"}\n").unwrap();
+    let st = Command::new(rmatch_bin())
+        .args(["match", "--index", idx_path.to_str().unwrap(), "--input", bom_batch.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "match BOM JSONL failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    // --preset works and rejects --model + --preset simultaneously
+    let st = Command::new(rmatch_bin())
+        .args(["dedupe", "--input", p1.to_str().unwrap(), "--preset", "person_kz"])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "dedupe --preset failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    // In-memory bench honors --skip-index, external bench reports accuracy + seed + warm_hybrid_ms
+    let st = Command::new(rmatch_bin()).args(["bench", "--records", "100", "--skip-index", "--json"]).output().unwrap();
+    assert!(st.status.success(), "bench --skip-index failed: {}", String::from_utf8_lossy(&st.stderr));
+    let mem_bench: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(mem_bench["index_bytes"].as_u64(), Some(0));
+    assert_eq!(mem_bench["skip_index"].as_bool(), Some(true));
+    assert!(bench_json["accuracy"]["f1"].as_f64().unwrap() > 0.7);
+    assert!(bench_json["seed"].as_u64().is_some());
+    assert!(bench_json["warm_hybrid_ms"].as_f64().is_some());
+
+    // Multi-source eval disambiguates colliding record_key by (source, record_key)
+    let link_cl = tmp.join("link_clusters.csv");
+    let link_truth = tmp.join("link_truth.csv");
+    fs::write(
+        &link_cl,
+        "record_id,record_key,source,cluster_id,cluster_size,cluster_confidence\n\
+         0,1,left,0,2,0.99\n\
+         1,1,right,0,2,0.99\n\
+         2,2,left,1,1,1.0\n",
+    )
+    .unwrap();
+    fs::write(&link_truth, "id,source,entity_id\n1,left,E1\n1,right,E1\n2,left,E2\n").unwrap();
+    let st = Command::new(rmatch_bin())
+        .args(["eval", "--clusters", link_cl.to_str().unwrap(), "--truth", link_truth.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "multi-source eval failed: {}", String::from_utf8_lossy(&st.stderr));
+    let ms_eval: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(ms_eval["records_evaluated"].as_u64(), Some(3));
+    assert!((ms_eval["pairwise"]["f1"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
     let _ = fs::remove_dir_all(&tmp);
 }

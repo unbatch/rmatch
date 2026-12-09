@@ -44,25 +44,76 @@ ENVIRONMENT:
   RMATCH_SNAPSHOT_DIR      Default allowed root directory for /admin/reload
 ";
 
+/// Normalize `--flag=value` into `["--flag", "value"]` while preserving standalone flags and values.
+fn normalize_cli_args(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut expect_val = false;
+    for a in raw {
+        if expect_val {
+            out.push(a);
+            expect_val = false;
+            continue;
+        }
+        if let Some((k, v)) = a.split_once('=')
+            && matches!(
+                k,
+                "--config"
+                    | "--index"
+                    | "--snapshot-dir"
+                    | "--bind"
+                    | "--api-key"
+                    | "--admin-api-key"
+                    | "--allowed-origin"
+                    | "--max-concurrency"
+                    | "--max-batch-size"
+            )
+        {
+            out.push(k.to_string());
+            out.push(v.to_string());
+            continue;
+        }
+        if matches!(
+            a.as_str(),
+            "--config"
+                | "--index"
+                | "--snapshot-dir"
+                | "--bind"
+                | "--api-key"
+                | "--admin-api-key"
+                | "--allowed-origin"
+                | "--max-concurrency"
+                | "--max-batch-size"
+        ) {
+            expect_val = true;
+        }
+        out.push(a);
+    }
+    out
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    let args = normalize_cli_args(env::args().skip(1).collect());
+    if args.is_empty() {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("rmatchd {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
 
-    // Pass 1: parse CLI flags properly (tracking value-taking flags so a flag value like `--api-key --config`
-    // is never misread as `--config`) to locate optional `--config <rmatchd.toml>`.
+    // Pass 1: parse CLI flags properly (skipping flag values so e.g. `--api-key -h` never prints help)
+    // and locate optional `--config <rmatchd.toml>`.
     let mut config_path: Option<PathBuf> = None;
     {
         let mut i = 0usize;
         while i < args.len() {
             match args[i].as_str() {
+                "--help" | "-h" => {
+                    print!("{USAGE}");
+                    return ExitCode::SUCCESS;
+                }
+                "--version" | "-V" => {
+                    println!("rmatchd {}", env!("CARGO_PKG_VERSION"));
+                    return ExitCode::SUCCESS;
+                }
                 "--config" => {
                     if i + 1 >= args.len() {
                         eprintln!("error: flag '--config' requires a value");
@@ -91,7 +142,7 @@ async fn main() -> ExitCode {
     }
 
     // Precedence: built-in defaults < env vars (RMATCH_BIND / RMATCH_API_KEY) < rmatchd.toml < CLI flags.
-    // Crucially, if `rmatchd.toml` omits `api_key` or `bind`, env vars remain active (never silently disabled!).
+    // Read `rmatchd.toml` once and parse both table presence and typed config from the same string.
     let mut cfg = ServiceConfig::default();
     let mut config_set_bind = false;
     if let Some(ref cp) = config_path {
@@ -105,10 +156,10 @@ async fn main() -> ExitCode {
         if let Ok(tbl) = raw.parse::<toml::Table>() {
             config_set_bind = tbl.contains_key("bind");
         }
-        match ServiceConfig::from_toml_path(cp) {
+        match toml::from_str::<ServiceConfig>(&raw) {
             Ok(file_cfg) => cfg = file_cfg,
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: invalid {}: {e}", cp.display());
                 return ExitCode::FAILURE;
             }
         }
@@ -138,13 +189,7 @@ async fn main() -> ExitCode {
         cfg.snapshot_dir = Some(PathBuf::from(env_dir));
     }
 
-    let mut verify = match cfg.parsed_verify_mode() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let mut verify_override: Option<VerifyMode> = None;
     let mut warm_mode = cfg.warm_mode;
 
     let mut i = 0;
@@ -209,11 +254,11 @@ async fn main() -> ExitCode {
                 }
             },
             "--verify" => {
-                verify = VerifyMode::Full;
+                verify_override = Some(VerifyMode::Full);
                 i += 1;
             }
             "--trusted-open" => {
-                verify = VerifyMode::HeaderOnly;
+                verify_override = Some(VerifyMode::HeaderOnly);
                 i += 1;
             }
             "--warm" => {
@@ -243,6 +288,17 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    let verify = if let Some(v) = verify_override {
+        v
+    } else {
+        match cfg.parsed_verify_mode() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
 
     let Some(path) = cfg.index.clone() else {
         eprintln!("error: missing required --index <INDEX.rmatch> (or index in --config)");

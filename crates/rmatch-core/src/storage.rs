@@ -51,10 +51,16 @@ pub struct SourceId(pub u16);
 /// Contiguous UTF-8 column storing `N` variable-length strings in a single byte buffer plus `N + 1` offsets.
 ///
 /// Empty/missing values occupy 0 bytes in `blob` and are represented by `offsets[i] == offsets[i + 1]`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StringColumn {
     blob: Vec<u8>,
     offsets: Vec<u64>,
+}
+
+impl Default for StringColumn {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StringColumn {
@@ -194,6 +200,11 @@ impl RecordTable {
         if let Some(pos) = self.source_names.iter().position(|s| s == name) {
             return SourceId(pos as u16);
         }
+        assert!(
+            self.source_names.len() < u16::MAX as usize,
+            "RecordTable supports at most {} distinct sources",
+            u16::MAX
+        );
         let id = SourceId(self.source_names.len() as u16);
         self.source_names.push(name.to_string());
         id
@@ -218,7 +229,7 @@ impl RecordTable {
     /// Append one record with values ordered parallel to [`RecordTable::column_names`].
     pub fn push_row(&mut self, key: &str, source: SourceId, values: &[&str]) -> RecordId {
         let id = RecordId(self.source_ids.len() as u32);
-        if key.is_empty() {
+        if key.trim().is_empty() {
             let fallback = format!("rec_{}", id.0);
             self.record_keys.push_raw(&fallback);
         } else {
@@ -252,7 +263,7 @@ impl RecordTable {
             }
         }
         let id = RecordId(self.source_ids.len() as u32);
-        if key.is_empty() {
+        if key.trim().is_empty() {
             let fallback = format!("rec_{}", id.0);
             self.record_keys.push_raw(&fallback);
         } else {

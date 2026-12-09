@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_array::array::{
-    Array, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, BooleanArray, Date32Array, Date64Array, Decimal128Array, Decimal256Array, DictionaryArray,
+    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeListArray,
+    LargeStringArray, ListArray, StringArray, StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_array::types::{Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type};
 use arrow_schema::{DataType, Field, Schema};
@@ -472,13 +472,7 @@ fn read_jsonl_reader_with_limit<R: BufRead>(
             let s = json_value_to_string(v).into_owned();
             map.insert(k.clone(), s);
         }
-        let key: Cow<'_, str> = id_column
-            .and_then(|c| map.get(c))
-            .or_else(|| map.get("id"))
-            .or_else(|| map.get("record_id"))
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let key: Cow<'_, str> = resolve_json_map_id(&map, id_column)
             .map_or_else(|| Cow::Owned(format!("{source_name}_{cur_line}")), Cow::Borrowed);
         table.push_map(&key, src, &map, true);
     }
@@ -801,9 +795,10 @@ pub fn write_golden_records(path: &Path, columns: &[String], golden: &[GoldenRec
     match DataFormat::from_path(path) {
         DataFormat::Csv | DataFormat::Tsv => {
             let delim = if DataFormat::from_path(path) == DataFormat::Tsv { '\t' } else { ',' };
+            let out_col_names = disambiguate_golden_columns(columns);
             let mut w = BufWriter::new(File::create(path)?);
             write!(w, "cluster_id{delim}member_count{delim}confidence")?;
-            for c in columns {
+            for c in &out_col_names {
                 write!(w, "{delim}{}", csv_escape(c, delim))?;
             }
             writeln!(w)?;
@@ -826,13 +821,14 @@ pub fn write_golden_records(path: &Path, columns: &[String], golden: &[GoldenRec
             w.flush()
         }
         DataFormat::Parquet => {
+            let out_col_names = disambiguate_golden_columns(columns);
             let mut fields = vec![
                 Field::new("cluster_id", DataType::UInt32, false),
                 Field::new("member_count", DataType::UInt32, false),
                 Field::new("confidence", DataType::Float32, false),
             ];
-            for col in columns {
-                fields.push(Field::new(col, DataType::Utf8, false));
+            for out_name in &out_col_names {
+                fields.push(Field::new(out_name, DataType::Utf8, false));
             }
             let schema = Arc::new(Schema::new(fields));
             let mut writer = create_parquet_writer(path, Arc::clone(&schema))?;
@@ -865,23 +861,7 @@ pub fn expand_input_paths(spec: &str) -> io::Result<Vec<PathBuf>> {
             continue;
         }
         if part.contains('*') || part.contains('?') {
-            let p = Path::new(part);
-            let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let glob_name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("invalid glob pattern '{part}'")))?;
-            let mut matched = Vec::new();
-            for entry in fs::read_dir(parent)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_file()
-                    && let Some(name) = path.file_name().and_then(|s| s.to_str())
-                    && wildcard_match(glob_name, name)
-                {
-                    matched.push(path);
-                }
-            }
+            let mut matched = expand_glob_path(part)?;
             matched.sort();
             if matched.is_empty() {
                 return Err(io::Error::new(ErrorKind::NotFound, format!("glob pattern '{part}' matched no files")));
@@ -950,6 +930,66 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn expand_glob_path(pattern: &str) -> io::Result<Vec<PathBuf>> {
+    use std::path::Component;
+    let p = Path::new(pattern);
+    let mut base_components: Vec<Component<'_>> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut in_glob = false;
+    for comp in p.components() {
+        if in_glob {
+            let s = comp.as_os_str().to_str().ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, format!("invalid UTF-8 glob segment in '{pattern}'"))
+            })?;
+            rest.push(s.to_string());
+        } else {
+            let s = comp.as_os_str().to_str().unwrap_or("");
+            if s.contains('*') || s.contains('?') {
+                in_glob = true;
+                rest.push(s.to_string());
+            } else {
+                base_components.push(comp);
+            }
+        }
+    }
+    let base: PathBuf =
+        if base_components.is_empty() { PathBuf::from(".") } else { base_components.into_iter().collect() };
+    let mut current = vec![base];
+    for (idx, seg) in rest.iter().enumerate() {
+        let is_last = idx + 1 == rest.len();
+        let has_wild = seg.contains('*') || seg.contains('?');
+        let mut next = Vec::new();
+        for dir in current {
+            if !has_wild {
+                let cand = dir.join(seg);
+                if (is_last && cand.is_file()) || (!is_last && cand.is_dir()) {
+                    next.push(cand);
+                }
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let keep = if is_last { path.is_file() } else { path.is_dir() };
+                if keep
+                    && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && wildcard_match(seg, name)
+                {
+                    next.push(path);
+                }
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    Ok(current)
+}
+
 /// Peek column names from a Parquet, CSV/TSV, or JSONL file without reading the full file.
 pub fn peek_schema_columns(path: &Path) -> io::Result<Vec<String>> {
     match DataFormat::from_path(path) {
@@ -978,6 +1018,9 @@ pub fn peek_schema_columns(path: &Path) -> io::Result<Vec<String>> {
                     .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("invalid UTF-8 header: {e}")))?;
                 cols.push(f.trim().to_string());
                 start = end;
+            }
+            if cols.is_empty() || cols.iter().all(String::is_empty) {
+                return Err(io::Error::new(ErrorKind::InvalidData, "CSV/TSV header row has no column names"));
             }
             disambiguate_column_names(&mut cols);
             Ok(cols)
@@ -1019,6 +1062,19 @@ pub fn peek_schema_columns(path: &Path) -> io::Result<Vec<String>> {
     }
 }
 
+/// Union schema column names across multiple input files while preserving first-seen order.
+pub fn peek_union_schema_columns(paths: &[PathBuf]) -> io::Result<Vec<String>> {
+    let mut columns = Vec::new();
+    for p in paths {
+        for c in peek_schema_columns(p)? {
+            if !c.is_empty() && !columns.iter().any(|existing| existing == &c) {
+                columns.push(c);
+            }
+        }
+    }
+    Ok(columns)
+}
+
 /// Stream one or more Parquet/CSV/TSV/JSONL files directly into a disk-backed mmap'd [`ExternalRecordStore`]
 /// with O(1) heap RAM (zero full-table allocation — scales to 1B+ rows).
 pub fn ingest_paths_to_external(
@@ -1030,17 +1086,12 @@ pub fn ingest_paths_to_external(
     if paths.is_empty() {
         return Err(io::Error::new(ErrorKind::InvalidInput, "ingest_paths_to_external requires at least one path"));
     }
-    let mut columns: Vec<String> = Vec::new();
+    let mut columns = peek_union_schema_columns(paths)?;
     let mut push_col = |c: &str| {
         if !c.is_empty() && !columns.iter().any(|existing| existing == c) {
             columns.push(c.to_string());
         }
     };
-    for p in paths {
-        for c in peek_schema_columns(p)? {
-            push_col(&c);
-        }
-    }
     // Ensure model-referenced columns are always present even in sparse JSONL files where a field
     // first appears after the schema peek window.
     if let Some(ref id_c) = model.id_column {
@@ -1186,18 +1237,8 @@ fn stream_jsonl_to_external(
             col_names.iter().map(|c| obj.get(c).map_or(Cow::Borrowed(""), json_value_to_string)).collect();
         let refs: Vec<&str> = cells.iter().map(Cow::as_ref).collect();
         debug_assert_eq!(refs.len(), total_cols);
-        let key_cow: Option<Cow<'_, str>> = id_column
-            .and_then(|c| obj.get(c))
-            .or_else(|| obj.get("id"))
-            .or_else(|| obj.get("record_id"))
-            .map(json_value_to_string);
-        let key_trimmed = key_cow.as_deref().map(str::trim).filter(|k| !k.is_empty());
-        if let Some(k) = key_trimmed {
-            builder.push_row(k, src, &refs)?;
-        } else {
-            let fallback = format!("{source_name}_{}", builder.len());
-            builder.push_row(&fallback, src, &refs)?;
-        }
+        let key = resolve_json_obj_id(obj, id_column).unwrap_or_else(|| format!("{source_name}_{}", builder.len()));
+        builder.push_row(&key, src, &refs)?;
     }
     Ok(())
 }
@@ -1487,9 +1528,10 @@ pub fn write_golden_records_external(
     match DataFormat::from_path(path) {
         DataFormat::Csv | DataFormat::Tsv => {
             let delim = if DataFormat::from_path(path) == DataFormat::Tsv { '\t' } else { ',' };
+            let out_col_names = disambiguate_golden_columns(columns);
             let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
             write!(w, "cluster_id{delim}member_count{delim}confidence")?;
-            for c in columns {
+            for c in &out_col_names {
                 write!(w, "{delim}{}", csv_escape(c, delim))?;
             }
             writeln!(w)?;
@@ -1512,13 +1554,14 @@ pub fn write_golden_records_external(
             w.flush()
         }
         DataFormat::Parquet => {
+            let out_col_names = disambiguate_golden_columns(columns);
             let mut fields = vec![
                 Field::new("cluster_id", DataType::UInt32, false),
                 Field::new("member_count", DataType::UInt32, false),
                 Field::new("confidence", DataType::Float32, false),
             ];
-            for col in columns {
-                fields.push(Field::new(col, DataType::Utf8, false));
+            for out_name in &out_col_names {
+                fields.push(Field::new(out_name, DataType::Utf8, false));
             }
             let schema = Arc::new(Schema::new(fields));
             let mut writer = create_parquet_writer(path, Arc::clone(&schema))?;
@@ -1592,6 +1635,76 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+fn disambiguate_golden_columns(columns: &[String]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> =
+        ["cluster_id", "member_count", "confidence"].into_iter().map(String::from).collect();
+    let mut out = Vec::with_capacity(columns.len());
+    for col in columns {
+        let mut cand = if used.contains(col) { format!("attr_{col}") } else { col.clone() };
+        let mut suffix = 2usize;
+        while used.contains(&cand) {
+            cand = format!("attr_{col}_{suffix}");
+            suffix += 1;
+        }
+        used.insert(cand.clone());
+        out.push(cand);
+    }
+    out
+}
+
+fn resolve_json_map_id<'a>(map: &'a HashMap<String, String>, id_column: Option<&str>) -> Option<&'a str> {
+    if let Some(c) = id_column
+        && let Some(v) = map.get(c).map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        return Some(v);
+    }
+    for cand in ["id", "record_id", "rec_id"] {
+        if let Some(v) = map.get(cand).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+    }
+    for (k, v) in map {
+        if matches!(k.to_ascii_lowercase().as_str(), "id" | "record_id" | "rec_id") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_json_obj_id(obj: &serde_json::Map<String, serde_json::Value>, id_column: Option<&str>) -> Option<String> {
+    if let Some(c) = id_column
+        && let Some(v) = obj.get(c)
+    {
+        let s = json_value_to_string(v);
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for cand in ["id", "record_id", "rec_id"] {
+        if let Some(v) = obj.get(cand) {
+            let s = json_value_to_string(v);
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    for (k, v) in obj {
+        if matches!(k.to_ascii_lowercase().as_str(), "id" | "record_id" | "rec_id") {
+            let s = json_value_to_string(v);
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn resolve_id_col_idx(columns: &[String], id_column: Option<&str>) -> Option<usize> {
@@ -1686,10 +1799,39 @@ fn arrow_value_to_string_depth(arr: &dyn Array, row: usize, depth: u8) -> Cow<'_
     if let Some(a) = arr.as_any().downcast_ref::<TimestampNanosecondArray>() {
         return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000_000_000) as i32));
     }
+    if let Some(a) = arr.as_any().downcast_ref::<Decimal128Array>() {
+        return Cow::Owned(a.value_as_string(row));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Decimal256Array>() {
+        return Cow::Owned(a.value_as_string(row));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<ListArray>() {
+        return Cow::Owned(list_elem_to_json(a.value(row).as_ref(), depth + 1));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<LargeListArray>() {
+        return Cow::Owned(list_elem_to_json(a.value(row).as_ref(), depth + 1));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<FixedSizeListArray>() {
+        return Cow::Owned(list_elem_to_json(a.value(row).as_ref(), depth + 1));
+    }
     if let Some(s) = dictionary_value_to_string(arr, row, depth) {
         return s;
     }
     Cow::Borrowed("")
+}
+
+fn list_elem_to_json(values: &dyn Array, depth: u8) -> String {
+    if depth > MAX_ARROW_DICT_DEPTH || values.is_empty() {
+        return String::new();
+    }
+    let mut items = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        let s = arrow_value_to_string_depth(values, i, depth);
+        if !s.is_empty() {
+            items.push(s.into_owned());
+        }
+    }
+    if items.is_empty() { String::new() } else { serde_json::to_string(&items).unwrap_or_default() }
 }
 
 fn dictionary_value_to_string(arr: &dyn Array, row: usize, depth: u8) -> Option<Cow<'_, str>> {
@@ -2129,6 +2271,85 @@ mod tests {
         assert_eq!(sparse_store.raw(RecordId(0), phone_ci), "");
         assert_eq!(sparse_store.raw(RecordId(1), phone_ci), "+7 701 555 12 34");
         drop(sparse_store);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arrow_decimal_list_multisegment_glob_golden_collision_and_jsonl_rec_id() {
+        use arrow_array::builder::{ListBuilder, StringBuilder};
+
+        // 1. Arrow Decimal128 + ListArray (JSON-encoded for AliasKzRuLat)
+        let dec = Decimal128Array::from(vec![Some(12_345_i128), None]).with_precision_and_scale(10, 2).unwrap();
+        let mut list_b = ListBuilder::new(StringBuilder::new());
+        list_b.values().append_value("Нұрлан");
+        list_b.values().append_value("Nurlan");
+        list_b.append(true);
+        list_b.append(true); // empty list -> ""
+        let list_arr = list_b.finish();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("amount", dec.data_type().clone(), true),
+            Field::new("aliases", list_arr.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec!["d1", "d2"])), Arc::new(dec), Arc::new(list_arr)],
+        )
+        .unwrap();
+        let mut tbl = RecordTable::new(Vec::new());
+        let src = tbl.intern_source("arrow");
+        append_record_batch(&mut tbl, &batch, src, "arrow", Some("id")).unwrap();
+        assert_eq!(tbl.get_by_name(RecordId(0), "amount"), "123.45");
+        assert_eq!(tbl.get_by_name(RecordId(1), "amount"), "");
+        assert_eq!(tbl.get_by_name(RecordId(0), "aliases"), "[\"Нұрлан\",\"Nurlan\"]");
+        assert_eq!(tbl.get_by_name(RecordId(1), "aliases"), "");
+
+        // 2. Multi-segment directory glob (`sub_*/part_*.csv`) + schema union + all-empty CSV header rejection
+        let tmp = std::env::temp_dir().join(format!("rmatch_io_glob_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub_a")).unwrap();
+        fs::create_dir_all(tmp.join("sub_b")).unwrap();
+        fs::write(tmp.join("sub_a/part_1.csv"), "id,name\n1,Alice\n").unwrap();
+        fs::write(tmp.join("sub_b/part_2.csv"), "id,name,phone\n2,Bob,+77010001122\n").unwrap();
+        fs::write(tmp.join("empty_hdr.csv"), ",,\n1,2,3\n").unwrap();
+
+        let multi_glob = format!("{}/sub_*/part_*.csv", tmp.to_string_lossy().replace('\\', "/"));
+        let paths = expand_input_paths(&multi_glob).expect("multi-segment glob");
+        assert_eq!(paths.len(), 2);
+        let union_cols = peek_union_schema_columns(&paths).unwrap();
+        assert_eq!(union_cols, vec!["id", "name", "phone"]);
+        assert!(peek_schema_columns(&tmp.join("empty_hdr.csv")).is_err());
+
+        // 3. Golden record Parquet & CSV disambiguate colliding `cluster_id`/`confidence` attribute names
+        let pq_gold = tmp.join("collide.parquet");
+        let csv_gold = tmp.join("collide.csv");
+        let golden = vec![GoldenRecord {
+            cluster_id: 7,
+            member_count: 2,
+            member_ids: vec!["1".into(), "2".into()],
+            confidence: 0.99,
+            fields: [("cluster_id".into(), "orig_cid".into()), ("confidence".into(), "high".into())]
+                .into_iter()
+                .collect(),
+            lineage: std::collections::BTreeMap::new(),
+        }];
+        let cols = vec!["cluster_id".into(), "confidence".into()];
+        write_golden_records(&pq_gold, &cols, &golden).expect("golden parquet collision");
+        write_golden_records(&csv_gold, &cols, &golden).expect("golden csv collision");
+        let pq_back = read_parquet_file(&pq_gold, "g", None).unwrap();
+        assert_eq!(pq_back.get_by_name(RecordId(0), "cluster_id"), "7");
+        assert_eq!(pq_back.get_by_name(RecordId(0), "attr_cluster_id"), "orig_cid");
+        assert_eq!(pq_back.get_by_name(RecordId(0), "attr_confidence"), "high");
+        let csv_back = read_table(&csv_gold, "g", None).unwrap();
+        assert_eq!(csv_back.get_by_name(RecordId(0), "attr_cluster_id"), "orig_cid");
+
+        // 4. Case-insensitive + rec_id JSONL key resolution parity
+        let jsonl = "{\"REC_ID\":\"k100\",\"name\":\"Test\"}\n{\"ID\":\"k200\",\"name\":\"Test2\"}\n";
+        let jtbl = read_jsonl_reader_with_limit(jsonl.as_bytes(), "j", None, 4096).unwrap();
+        assert_eq!(jtbl.record_key(RecordId(0)), "k100");
+        assert_eq!(jtbl.record_key(RecordId(1)), "k200");
 
         let _ = fs::remove_dir_all(&tmp);
     }

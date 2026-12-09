@@ -802,7 +802,7 @@ where
     }
     for idx in 0..kept.len() {
         let a = RecordId(kept[idx]);
-        let end = (idx + 1 + window).min(kept.len());
+        let end = (idx + 1).saturating_add(window).min(kept.len());
         for &other in &kept[(idx + 1)..end] {
             let b = RecordId(other);
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
@@ -937,17 +937,19 @@ where
 
     let mut cur_key: Option<String> = None;
     let mut cur_group: Vec<u32> = Vec::new();
-    let mut win_buf: VecDeque<u32> = VecDeque::with_capacity(window + 1);
+    let mut cur_group_len = 0usize;
+    let eff_win = window.min(10_000);
+    let mut win_buf: VecDeque<u32> = VecDeque::with_capacity(eff_win.saturating_add(1));
     let mut kept_pos = 0u32;
 
-    let mut flush_group = |group: &mut Vec<u32>| {
-        if group.is_empty() {
+    let mut flush_group = |group: &mut Vec<u32>, group_len: &mut usize| {
+        if *group_len == 0 {
             return;
         }
-        if group.len() > max_block_size {
+        if *group_len > max_block_size {
             stats.blocks_skipped_skew += 1;
-            stats.records_dropped_skew += group.len() as u64;
-        } else {
+            stats.records_dropped_skew += *group_len as u64;
+        } else if eff_win > 0 {
             for &rid in group.iter() {
                 rank[rid as usize] = kept_pos;
                 kept_pos += 1;
@@ -961,13 +963,14 @@ where
                         emit(lo, hi);
                     }
                 }
-                if win_buf.len() == window {
+                if win_buf.len() >= eff_win {
                     win_buf.pop_front();
                 }
                 win_buf.push_back(rid);
             }
         }
         group.clear();
+        *group_len = 0;
     };
 
     while let Some(Reverse((k, rid, r_idx))) = heap.pop() {
@@ -975,12 +978,17 @@ where
             heap.push(Reverse((nk, nrid, r_idx)));
         }
         if cur_key.as_deref() != Some(k.as_str()) {
-            flush_group(&mut cur_group);
+            flush_group(&mut cur_group, &mut cur_group_len);
             cur_key = Some(k);
         }
-        cur_group.push(rid);
+        cur_group_len += 1;
+        if cur_group_len <= max_block_size {
+            cur_group.push(rid);
+        } else if !cur_group.is_empty() {
+            cur_group.clear();
+        }
     }
-    flush_group(&mut cur_group);
+    flush_group(&mut cur_group, &mut cur_group_len);
     if kept_pos >= 2 {
         stats.blocks_total = 1;
     }
@@ -1109,6 +1117,7 @@ where
     let use_spill = should_spill(estimated_bytes, cfg);
 
     // Process band by band with canonical inter-band dedup (emit in band `b` iff no band `< b` already matched).
+    let mut skew_dropped_bits = vec![0u64; n.div_ceil(64)];
     for band in 0..bands {
         #[cfg(not(target_family = "wasm"))]
         if use_spill {
@@ -1135,6 +1144,7 @@ where
                     cfg.link_mode,
                     prior_sigs,
                     &mut all_hashes,
+                    &mut skew_dropped_bits,
                     &mut stats,
                     emit,
                 );
@@ -1160,6 +1170,7 @@ where
             cfg.link_mode,
             prior_sigs,
             &mut all_hashes,
+            &mut skew_dropped_bits,
             &mut stats,
             emit,
         );
@@ -1177,6 +1188,7 @@ fn emit_lsh_band_entries<F>(
     link_mode: LinkMode,
     prior_sigs: &[PassSignature],
     all_hashes: &mut [u64],
+    skew_dropped_bits: &mut [u64],
     stats: &mut PassBlockStats,
     emit: &mut F,
 ) where
@@ -1194,9 +1206,14 @@ fn emit_lsh_band_entries<F>(
             stats.blocks_total += 1;
             if block_len > max_block_size {
                 stats.blocks_skipped_skew += 1;
-                stats.records_dropped_skew += block_len as u64;
                 for &(_, rid) in &entries[i..j] {
-                    all_hashes[rid as usize * bands + band] = 0;
+                    let ru = rid as usize;
+                    all_hashes[ru * bands + band] = 0;
+                    let mask = 1u64 << (ru & 63);
+                    if (skew_dropped_bits[ru >> 6] & mask) == 0 {
+                        skew_dropped_bits[ru >> 6] |= mask;
+                        stats.records_dropped_skew += 1;
+                    }
                 }
             } else {
                 for p in i..j {
@@ -1349,6 +1366,7 @@ impl SpillPartitions {
                 w.flush()?;
             }
             drop(sub_writers);
+            drop(r);
             let _ = fs::remove_file(c_path);
         }
         self.fine_paths = fine_paths;
@@ -1736,7 +1754,6 @@ fn score_candidate_pairs_spilled_parallel(
                                 let out = res?;
                                 pass_stats.blocks_total += out.blocks_total;
                                 pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
-                                pass_stats.records_dropped_skew += out.records_dropped_skew;
                                 pass_stats.pairs_raw += out.pairs_raw;
                                 pass_stats.pairs_emitted += out.pairs_emitted;
                                 for rid in out.skipped_rids {
@@ -1746,6 +1763,24 @@ fn score_candidate_pairs_spilled_parallel(
                             }
                         }
                     }
+                    // Deduplicate skew-dropped record count across bands so telemetry stays <= 100%.
+                    let mut dropped_unique = 0u64;
+                    for r in 0..n {
+                        let base = r * *bands;
+                        let mut any_dropped = false;
+                        let mut any_kept = false;
+                        for b in 0..*bands {
+                            if all_hashes[base + b] == 0 {
+                                any_dropped = true;
+                            } else {
+                                any_kept = true;
+                            }
+                        }
+                        if any_dropped && !any_kept && pass_stats.blocks_skipped_skew > 0 {
+                            dropped_unique += 1;
+                        }
+                    }
+                    pass_stats.records_dropped_skew = dropped_unique;
                 }
                 stats.total_pairs_emitted += pass_stats.pairs_emitted;
                 stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
@@ -2117,7 +2152,7 @@ fn run_snm_pass_parallel_score(
                 let mut local_scored = Vec::new();
                 for idx in start..end_idx {
                     let a = RecordId(kept_ref[idx]);
-                    let w_end = (idx + 1 + window).min(kept_ref.len());
+                    let w_end = (idx + 1).saturating_add(window).min(kept_ref.len());
                     for &other in &kept_ref[(idx + 1)..w_end] {
                         let b = RecordId(other);
                         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
@@ -2307,7 +2342,6 @@ fn run_lsh_pass_parallel_score(
             if let Some(out) = slot.into_inner().expect("lsh res unwrap") {
                 stats.blocks_total += out.blocks_total;
                 stats.blocks_skipped_skew += out.blocks_skipped_skew;
-                stats.records_dropped_skew += out.records_dropped_skew;
                 stats.pairs_raw += out.pairs_raw;
                 stats.pairs_emitted += out.pairs_emitted;
                 for rid in out.skipped_rids {
@@ -2316,6 +2350,16 @@ fn run_lsh_pass_parallel_score(
                 all_scored.extend(out.scored);
             }
         }
+    }
+    if stats.blocks_skipped_skew > 0 {
+        let mut dropped_unique = 0u64;
+        for r in 0..n {
+            let base = r * bands;
+            if (0..bands).all(|b| all_hashes[base + b] == 0) {
+                dropped_unique += 1;
+            }
+        }
+        stats.records_dropped_skew = dropped_unique;
     }
 
     (stats, PassSignature::Lsh { bands, hashes: all_hashes }, all_scored)

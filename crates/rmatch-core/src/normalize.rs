@@ -20,7 +20,7 @@ pub enum NormalizeMode {
     KzRuLat,
     /// KZ/RU/Lat-aware phonetic code (post-transliteration Double Metaphone-inspired).
     Phonetic,
-    /// Legal entity name normalization: strip OPF (`ТОО`, `ЖШС`, `LLP`, `АО`, `АҚ`, `JSC`, `ООО`, `LLC`, etc.) + cross-script fold.
+    /// Legal entity name normalization: strip OPF (`ТОО`, `ЖШС`, `LLP`, `АО`, `Акционерлік қоғам`, `JSC`, `ООО`, `LLC`, etc.) + cross-script fold.
     OpfStrip,
     /// Person name normalization: cross-script fold + strip patronymics (`-ұлы/-қызы/-ович/-овна`) + token sort.
     NameTokens,
@@ -355,9 +355,10 @@ pub fn fold_kz_ru_lat(input: &str) -> String {
             'ъ' | 'ь' | '\'' | '’' | '`' => continue,
             'ю' => "yu",
             'я' => "ya",
-            // Direct ASCII
-            'a'..='z' | '0'..='9' => {
-                stage1.push(ch);
+            'ß' => "ss",
+            // Direct ASCII and non-Cyrillic/non-Latin Unicode alphanumerics (CJK, Arabic, Greek, etc.)
+            c if c.is_alphanumeric() => {
+                stage1.push(c);
                 prev_space = false;
                 continue;
             }
@@ -435,6 +436,10 @@ fn canonicalize_latin_digraphs(s: &str) -> String {
                 out.push('k');
             }
             i += 1;
+        } else if b >= 0x80 {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
             out.push(b as char);
             i += 1;
@@ -580,6 +585,7 @@ const OPF_TOKENS: &[&str] = &[
     "aktsionernoe",
     "obshestvo",
     "ogranichennoi",
+    "otvetstvennostyu",
     "otvetstvennostiu",
     "publichnoe",
     "zakritoe",
@@ -958,6 +964,10 @@ mod tests {
             normalize_value("Ахметов Нұрлан | Nurlan Akhmetov", NormalizeMode::AliasKzRuLat),
             "ahmetov nurlan|nurlan ahmetov"
         );
+        // Russian "ответственностью" OPF stripping + German ß + non-Cyrillic/non-Latin preservation
+        assert_eq!(strip_opf("Общество с ограниченной ответственностью Восток"), "s vostok");
+        assert_eq!(fold_kz_ru_lat("Straße"), "strasse");
+        assert_eq!(fold_kz_ru_lat("東京株式会社"), "東京株式会社");
     }
 
     #[test]

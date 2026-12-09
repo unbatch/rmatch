@@ -61,6 +61,7 @@ impl WarmMode {
 
 /// Declarative TOML service configuration (`rmatchd.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub index: Option<PathBuf>,
     /// Allowed root directory for `POST /admin/reload` target files (defaults to `index.parent()` when omitted).
@@ -121,6 +122,12 @@ impl Default for ServiceConfig {
 }
 
 impl ServiceConfig {
+    /// Parse a `rmatchd.toml` configuration string (rejecting unknown fields).
+    pub fn from_toml_str(raw: &str) -> io::Result<Self> {
+        toml::from_str(raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid rmatchd TOML: {e}")))
+    }
+
     /// Parse a `rmatchd.toml` configuration file.
     pub fn from_toml_path(path: &Path) -> io::Result<Self> {
         let raw = std::fs::read_to_string(path)?;
@@ -180,6 +187,8 @@ pub struct ServiceMetrics {
     pub match_requests_total: AtomicU64,
     pub match_batch_requests_total: AtomicU64,
     pub match_batch_records_total: AtomicU64,
+    pub match_batch_latency_us_sum: AtomicU64,
+    pub match_batch_latency_count: AtomicU64,
     pub explain_requests_total: AtomicU64,
     pub mcp_requests_total: AtomicU64,
     pub auth_rejected_total: AtomicU64,
@@ -203,6 +212,11 @@ impl ServiceMetrics {
             }
         }
         self.match_latency_buckets[7].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn observe_batch_latency(&self, elapsed_us: u64) {
+        self.match_batch_latency_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+        self.match_batch_latency_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn render_prometheus(&self, idx: &RmatchIndex) -> String {
@@ -262,6 +276,17 @@ impl ServiceMetrics {
         let sum_sec = self.match_latency_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let _ = writeln!(s, "rmatch_match_duration_seconds_sum {sum_sec:.6}");
         let _ = writeln!(s, "rmatch_match_duration_seconds_count {}", self.match_latency_count.load(Ordering::Relaxed));
+        let batch_sum_sec = self.match_batch_latency_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let _ = writeln!(s, "# HELP rmatch_match_batch_duration_seconds_sum Cumulative latency of /v1/match/batch.");
+        let _ = writeln!(s, "# TYPE rmatch_match_batch_duration_seconds_sum counter");
+        let _ = writeln!(s, "rmatch_match_batch_duration_seconds_sum {batch_sum_sec:.6}");
+        let _ = writeln!(s, "# HELP rmatch_match_batch_duration_seconds_count Total completed /v1/match/batch calls.");
+        let _ = writeln!(s, "# TYPE rmatch_match_batch_duration_seconds_count counter");
+        let _ = writeln!(
+            s,
+            "rmatch_match_batch_duration_seconds_count {}",
+            self.match_batch_latency_count.load(Ordering::Relaxed)
+        );
         s
     }
 }
@@ -641,23 +666,27 @@ pub fn build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) 
         .with_state(state)
 }
 
-/// Constant-time byte-slice comparison (no early exit on mismatch, hardened against compiler shortcutting).
+/// Constant-time byte-slice comparison (fixed minimum iterations + `black_box` to avoid length-knee leaks).
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let ba = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(ba ^ bb);
+    let mut diff = std::hint::black_box(a.len() ^ b.len());
+    let span = a.len().max(b.len()).max(64);
+    for i in 0..span {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(std::hint::black_box(ba ^ bb));
     }
     std::hint::black_box(diff) == 0
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = raw[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 async fn auth_and_metrics_middleware(
@@ -838,7 +867,7 @@ async fn handle_match(State(st): State<ServiceState>, Json(req): Json<MatchReque
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("invalid record: {e}") }))).into_response();
         }
     };
-    let top_k = req.top_k.clamp(1, 200);
+    let top_k = req.top_k.min(200);
     let min_prob = req.min_probability.clamp(0.0, 1.0);
     let group_by_cluster = req.group_by_cluster;
     let t0 = Instant::now();
@@ -885,7 +914,7 @@ async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<Matc
     }
     let count = parsed_records.len();
     st.metrics.match_batch_records_total.fetch_add(count as u64, Ordering::Relaxed);
-    let top_k = req.top_k.clamp(1, 200);
+    let top_k = req.top_k.min(200);
     let min_prob = req.min_probability.clamp(0.0, 1.0);
     let group_by_cluster = req.group_by_cluster;
     let t0 = Instant::now();
@@ -902,7 +931,9 @@ async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<Matc
             Err(err_resp) => return err_resp,
         };
 
-    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let elapsed = t0.elapsed();
+    st.metrics.observe_batch_latency(elapsed.as_micros() as u64);
+    let latency_ms = elapsed.as_secs_f64() * 1000.0;
     (StatusCode::OK, Json(MatchBatchApiResponse { latency_ms, count, results })).into_response()
 }
 
@@ -1175,6 +1206,7 @@ async fn handle_mcp(State(st): State<ServiceState>, body: String) -> impl IntoRe
 }
 
 fn openapi_spec() -> Value {
+    let bearer_sec = json!([{ "bearerAuth": [] }]);
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1192,52 +1224,137 @@ fn openapi_spec() -> Value {
             "/readyz": { "get": { "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
             "/metrics": { "get": { "summary": "Prometheus text exposition metrics", "responses": { "200": { "description": "Prometheus metrics" } } } },
             "/openapi.json": { "get": { "summary": "OpenAPI 3.1 specification", "responses": { "200": { "description": "OpenAPI JSON" } } } },
-            "/v1/stats": { "get": { "summary": "Index provenance, model, and cluster telemetry", "responses": { "200": { "description": "Stats JSON" } } } },
+            "/v1/stats": {
+                "get": {
+                    "summary": "Index provenance, model, and cluster telemetry",
+                    "security": bearer_sec,
+                    "responses": { "200": { "description": "Stats JSON" }, "401": { "description": "Unauthorized" } }
+                }
+            },
             "/v1/match": {
                 "post": {
                     "summary": "Real-time single-record match with Waterfall explainability and optional group_by_cluster",
-                    "responses": { "200": { "description": "Match hits" } }
+                    "security": bearer_sec,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["record"],
+                                    "properties": {
+                                        "record": { "type": "object", "additionalProperties": true },
+                                        "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
+                                        "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+                                        "group_by_cluster": { "type": "boolean", "default": false }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "Match hits" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" } }
                 }
             },
             "/v1/match/batch": {
                 "post": {
                     "summary": "Parallel batch record matching over up to max_batch_size records",
-                    "responses": { "200": { "description": "Batch match results" } }
+                    "security": bearer_sec,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["records"],
+                                    "properties": {
+                                        "records": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+                                        "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
+                                        "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+                                        "group_by_cluster": { "type": "boolean", "default": false }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "Batch match results" }, "400": { "description": "Bad request" }, "413": { "description": "Payload too large" } }
                 }
             },
             "/v1/explain": {
                 "post": {
                     "summary": "Fellegi-Sunter Waterfall explanation for two indexed record IDs or two inline records",
-                    "responses": { "200": { "description": "MatchExplanation JSON" } }
+                    "security": bearer_sec,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "left_id": { "type": "string" },
+                                        "right_id": { "type": "string" },
+                                        "record_a": { "type": "object", "additionalProperties": true },
+                                        "record_b": { "type": "object", "additionalProperties": true }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "MatchExplanation JSON" }, "400": { "description": "Bad request" } }
                 }
             },
             "/v1/entity/{id}": {
                 "get": {
                     "summary": "Fetch an indexed entity record and its cluster membership",
+                    "security": bearer_sec,
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Record key or numeric record_id" }
+                    ],
                     "responses": { "200": { "description": "EntityRecordView" }, "404": { "description": "Not found" } }
                 }
             },
             "/v1/cluster/{id}": {
                 "get": {
                     "summary": "Fetch all members and confidence for a resolved entity cluster",
+                    "security": bearer_sec,
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 0 }, "description": "Numeric cluster_id" }
+                    ],
                     "responses": { "200": { "description": "ClusterView" }, "404": { "description": "Not found" } }
                 }
             },
             "/v1/clusters": {
                 "get": {
                     "summary": "List top resolved entity clusters by size",
+                    "security": bearer_sec,
+                    "parameters": [
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 } },
+                        { "name": "min_size", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 2 } }
+                    ],
                     "responses": { "200": { "description": "Cluster list" } }
                 }
             },
             "/admin/reload": {
                 "post": {
                     "summary": "Atomically hot-reload the underlying RMATCH01 mmap index",
-                    "responses": { "200": { "description": "Reloaded" } }
+                    "security": bearer_sec,
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "path": { "type": "string" } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "Reloaded" }, "403": { "description": "Path disallowed" } }
                 }
             },
             "/mcp": {
                 "post": {
                     "summary": "Model Context Protocol (MCP 2025-03-26) JSON-RPC 2.0 endpoint",
+                    "security": bearer_sec,
                     "responses": { "200": { "description": "JSON-RPC response" }, "202": { "description": "Notification accepted" } }
                 }
             }
@@ -1545,6 +1662,14 @@ mod tests {
         let big_resp = http_request(addr, &big_req).await;
         assert!(big_resp.contains("413"), "oversized reload body should return 413: {big_resp}");
 
+        // Case-insensitive Bearer scheme (RFC 9110) works
+        let lower_bearer = http_request(
+            addr,
+            "GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: bearer read-secret-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(lower_bearer.contains("200 OK"), "case-insensitive bearer must pass: {lower_bearer}");
+
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&outside_dir);
@@ -1692,5 +1817,89 @@ mod tests {
         }
         let batch_out = pool.execute_batch(&idx, batch_recs, 3, 0.5, false).expect("pool must survive prior panic");
         assert_eq!(batch_out.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn service_config_admin_key_top_k_zero_openapi_and_mcp_validation() {
+        // 1. ServiceConfig rejects unknown TOML fields
+        let bad_toml = "bind = \"127.0.0.1:8090\"\ntypo_field = 123\n";
+        assert!(ServiceConfig::from_toml_str(bad_toml).is_err());
+
+        let (table, _) = generate_synthetic_kz_dataset(20, 99);
+        let model = ModelSpec::default_person_kz();
+        let res = run_resolution(&table, &model, &RunOptions::default()).unwrap();
+        let idx = Arc::new(RmatchIndex::build("sec_ds", &table, &model, &res.clusters, r1_stats(&res)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router_with_options(
+            Arc::clone(&idx),
+            ServiceOptions {
+                api_key: Some("read-key".into()),
+                admin_api_key: Some("admin-key".into()),
+                ..ServiceOptions::default()
+            },
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // 2. Separate admin_api_key protects /admin/reload from regular read-key (returns 403 Forbidden)
+        let reload_with_read = http_request(
+            addr,
+            "POST /admin/reload HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer read-key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            reload_with_read.contains("403 Forbidden"),
+            "read-only token on /admin must return 403: {reload_with_read}"
+        );
+
+        // 3. top_k == 0 returns 0 hits cleanly
+        let q = table.row_map(rmatch_core::storage::RecordId(0));
+        let tk0_body = serde_json::to_string(&json!({ "record": q, "top_k": 0, "min_probability": 0.0 })).unwrap();
+        let tk0_req = format!(
+            "POST /v1/match HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer read-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tk0_body}",
+            tk0_body.len()
+        );
+        let tk0_resp = http_request(addr, &tk0_req).await;
+        assert!(tk0_resp.contains("200 OK") && tk0_resp.contains("\"hits\":[]"), "top_k=0 failed: {tk0_resp}");
+
+        // 4. OpenAPI spec includes path parameter definitions
+        let spec = openapi_spec();
+        assert!(spec["paths"]["/v1/entity/{id}"]["get"]["parameters"].is_array());
+        assert!(spec["paths"]["/v1/cluster/{id}"]["get"]["parameters"].is_array());
+
+        // 5. MCP strict type validation and rmatch_match_batch
+        let bad_type = mcp::handle_mcp_request(
+            &idx,
+            &json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "rmatch_match", "arguments": { "record": {"name":"A"}, "top_k": "five" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bad_type["result"]["isError"].as_bool(),
+            Some(true),
+            "wrong MCP top_k type must return MCP tool error: {bad_type}"
+        );
+        assert!(bad_type["result"]["content"][0]["text"].as_str().unwrap_or("").contains("top_k"));
+
+        let batch_mcp = mcp::handle_mcp_request(
+            &idx,
+            &json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "rmatch_match_batch", "arguments": { "records": [q], "top_k": 3, "group_by_cluster": true } }
+            }),
+        )
+        .unwrap();
+        assert!(batch_mcp.get("result").is_some(), "rmatch_match_batch must succeed: {batch_mcp}");
+
+        server.abort();
+    }
+
+    fn r1_stats(res: &rmatch_core::pipeline::ResolutionOutput) -> rmatch_core::blocking::BlockingStats {
+        res.blocking_stats.clone()
     }
 }

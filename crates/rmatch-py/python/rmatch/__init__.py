@@ -107,6 +107,15 @@ def _clean_scalar(v: Any) -> Any:
         return f
     if isinstance(v, str):
         return v
+    if isinstance(v, (list, tuple)):
+        cleaned = [_clean_scalar(elem) for elem in v]
+        cleaned = [x for x in cleaned if x != ""]
+        return json.dumps(cleaned, ensure_ascii=False, allow_nan=False) if cleaned else ""
+    if isinstance(v, dict):
+        if not v:
+            return ""
+        cleaned_map = {str(k): _clean_scalar(val) for k, val in v.items()}
+        return json.dumps(cleaned_map, ensure_ascii=False, allow_nan=False)
     s = str(v)
     if s in ("<NA>", "NaT"):
         return ""
@@ -199,7 +208,7 @@ class Model:
 
     @classmethod
     def person_global(cls) -> "Model":
-        """Return the international person-resolution preset (name/dob/email/phone/city)."""
+        """Return the international person-resolution preset (first_name, surname, dob, email)."""
         return cls(json.loads(_rmatch.preset_model_json("person_global")))
 
     @classmethod
@@ -224,10 +233,9 @@ class Model:
 
     @classmethod
     def from_dict(cls, spec: Mapping[str, Any]) -> "Model":
-        """Create a validated `Model` from a dictionary."""
-        m = cls(spec)
-        _ = m.to_toml()
-        return m
+        """Create a validated and normalized `Model` from a dictionary."""
+        toml_str = cls(spec).to_toml()
+        return cls(json.loads(_rmatch.model_toml_to_json(toml_str)))
 
     def _clone(self) -> "Model":
         return Model(self._spec)
@@ -263,17 +271,28 @@ class Model:
             out._spec["prior_lambda"] = float(prior_lambda)
         return out
 
+    def link_mode(self, mode: str) -> "Model":
+        """Set resolution mode (`'dedupe'` or `'link_only'`)."""
+        norm = str(mode).strip().lower()
+        if norm not in ("dedupe", "link_only"):
+            raise ValueError(f"invalid link_mode {mode!r}: expected 'dedupe' or 'link_only'")
+        out = self._clone()
+        out._spec["link_mode"] = norm
+        return out
+
     def anti_chaining(
         self,
         *,
         enabled: bool = True,
-        cut_threshold: float = 0.65,
-        missing_edge_penalty: float = 0.10,
+        cut_threshold: float | None = None,
+        missing_edge_penalty: float | None = None,
     ) -> "Model":
         out = self._clone()
         out._spec["anti_chaining"] = bool(enabled)
-        out._spec["anti_chaining_cut_threshold"] = float(cut_threshold)
-        out._spec["anti_chaining_missing_edge_penalty"] = float(missing_edge_penalty)
+        if cut_threshold is not None:
+            out._spec["anti_chaining_cut_threshold"] = float(cut_threshold)
+        if missing_edge_penalty is not None:
+            out._spec["anti_chaining_missing_edge_penalty"] = float(missing_edge_penalty)
         return out
 
     def block_equi(
@@ -570,6 +589,9 @@ def dedupe(
     memory_budget_mb: int = 512,
     emit_rgraph_path: PathArg | None = None,
     out_index_path: PathArg | None = None,
+    dataset: str | None = None,
+    force_external_spill: bool = False,
+    build_golden: bool = True,
 ) -> ResolutionResult:
     """Deduplicate a PyArrow Table, Polars DataFrame, DuckDB relation, or Pandas DataFrame via zero-copy Arrow C Stream."""
     resolved_toml = _resolve_model_toml(model, model_toml)
@@ -581,6 +603,9 @@ def dedupe(
         memory_budget_mb=memory_budget_mb,
         emit_rgraph_path=_opt_fspath(emit_rgraph_path),
         out_index_path=_opt_fspath(out_index_path),
+        dataset=dataset,
+        force_external_spill=force_external_spill,
+        build_golden=build_golden,
     )
     return ResolutionResult(
         clusters=_capsule_to_arrow_output(cl_cap),
@@ -600,6 +625,9 @@ def link(
     memory_budget_mb: int = 512,
     emit_rgraph_path: PathArg | None = None,
     out_index_path: PathArg | None = None,
+    dataset: str | None = None,
+    force_external_spill: bool = False,
+    build_golden: bool = True,
 ) -> ResolutionResult:
     """Link two Arrow-compatible tables (`left` and `right`) strictly across sources."""
     resolved_toml = _resolve_model_toml(model, model_toml)
@@ -613,6 +641,9 @@ def link(
         memory_budget_mb=memory_budget_mb,
         emit_rgraph_path=_opt_fspath(emit_rgraph_path),
         out_index_path=_opt_fspath(out_index_path),
+        dataset=dataset,
+        force_external_spill=force_external_spill,
+        build_golden=build_golden,
     )
     return ResolutionResult(
         clusters=_capsule_to_arrow_output(cl_cap),
@@ -774,6 +805,12 @@ class Index:
 
     def explain_ids(self, left_key: str, right_key: str) -> Explanation:
         return Explanation(json.loads(self._require_open().explain_ids_json(left_key, right_key)))
+
+    def explain_records(self, record_a: Mapping[str, Any], record_b: Mapping[str, Any]) -> Explanation:
+        """Explain two inline records using this index's model and zero-copy POD TF table."""
+        a_json = json.dumps(_clean_record(record_a), allow_nan=False)
+        b_json = json.dumps(_clean_record(record_b), allow_nan=False)
+        return Explanation(json.loads(self._require_open().explain_records_json(a_json, b_json)))
 
     def get_entity(self, key_or_id: str) -> dict[str, Any]:
         return json.loads(self._require_open().get_entity_json(key_or_id))

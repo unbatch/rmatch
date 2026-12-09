@@ -6,20 +6,32 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rmatch_core::index::{RmatchIndex, VerifyMode};
-use rmatch_service::mcp::handle_mcp_request;
+use rmatch_service::{WarmMode, mcp::handle_mcp_request};
 
 const MAX_STDIN_LINE_BYTES: usize = 1024 * 1024;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::with_capacity(raw_args.len());
+    for a in raw_args {
+        if let Some((k, v)) = a.split_once('=')
+            && k == "--index"
+        {
+            args.push(k.to_string());
+            args.push(v.to_string());
+        } else {
+            args.push(a);
+        }
+    }
     let mut index_path: Option<PathBuf> = None;
     let mut verify = VerifyMode::Structural;
+    let mut warm_mode = WarmMode::Hybrid;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "USAGE: rmatch-mcp --index <INDEX.rmatch> [--verify | --trusted-open] [-h | --help] [-V | --version]"
+                    "USAGE: rmatch-mcp --index <INDEX.rmatch> [--verify | --trusted-open] [--warm-hybrid | --warm | --no-warm] [-h | --help] [-V | --version]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -43,6 +55,18 @@ fn main() -> ExitCode {
                 verify = VerifyMode::HeaderOnly;
                 i += 1;
             }
+            "--warm-hybrid" => {
+                warm_mode = WarmMode::Hybrid;
+                i += 1;
+            }
+            "--warm" => {
+                warm_mode = WarmMode::Full;
+                i += 1;
+            }
+            "--no-warm" => {
+                warm_mode = WarmMode::None;
+                i += 1;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::FAILURE;
@@ -56,7 +80,10 @@ fn main() -> ExitCode {
     };
 
     let idx = match RmatchIndex::open(&path, verify) {
-        Ok(idx) => idx,
+        Ok(idx) => {
+            warm_mode.apply(&idx);
+            idx
+        }
         Err(e) => {
             eprintln!("error opening {}: {e}", path.display());
             return ExitCode::FAILURE;

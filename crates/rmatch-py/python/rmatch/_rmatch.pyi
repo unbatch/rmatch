@@ -32,6 +32,7 @@ class _NativeIndex:
     ) -> str: ...
     def top_clusters_json(self, limit: int = 25, min_size: int = 2) -> str: ...
     def explain_ids_json(self, left_key: str, right_key: str) -> str: ...
+    def explain_records_json(self, record_a_json: str, record_b_json: str) -> str: ...
     def get_entity_json(self, key_or_id: str) -> str: ...
     def get_cluster_json(self, cluster_id: int) -> str: ...
 
@@ -42,6 +43,9 @@ def dedupe_arrow_stream(
     memory_budget_mb: int = 512,
     emit_rgraph_path: str | None = None,
     out_index_path: str | None = None,
+    dataset: str | None = None,
+    force_external_spill: bool = False,
+    build_golden: bool = True,
 ) -> tuple[Any, Any, Any, str]: ...
 
 def link_arrow_streams(
@@ -52,6 +56,9 @@ def link_arrow_streams(
     memory_budget_mb: int = 512,
     emit_rgraph_path: str | None = None,
     out_index_path: str | None = None,
+    dataset: str | None = None,
+    force_external_spill: bool = False,
+    build_golden: bool = True,
 ) -> tuple[Any, Any, Any, str]: ...
 
 def train_arrow_stream(

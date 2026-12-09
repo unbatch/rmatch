@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::blocking::{BlockingConfig, BlockingStats, score_candidate_pairs_parallel};
 use crate::cluster::{
-    ClusterConfig, ClusterResult, GoldenRecord, afforest_wcc, build_golden_records, cluster_records_with_sources,
+    ClusterConfig, ClusterResult, ConflictKeyGroups, GoldenRecord, SourceLookup, afforest_wcc, build_golden_records,
+    cluster_records_from_wcc,
 };
-use crate::hash::{FastMap, FastSet, splitmix64};
+use crate::hash::{FastMap, FastSet, fnv1a_64, splitmix64};
 use crate::index::{ClusterView, EntityRecordView, RmatchIndex, compute_score_histogram};
 use crate::model::{ComparatorKind, LinkMode, ModelSpec};
 use crate::normalize::{compute_iin_bin_check_digit, validate_iin_bin};
@@ -82,38 +83,88 @@ pub fn run_resolution_with_norm(
         cut_threshold: model.anti_chaining_cut_threshold,
         missing_edge_penalty: model.anti_chaining_missing_edge_penalty,
     };
-    let transitive_cl = detect_transitive_cannot_links(table.len(), model, norm_cols, &scored_pairs);
-    let link_only_sources = if model.link_mode == LinkMode::LinkOnly { Some(table.source_ids()) } else { None };
-    let clusters = cluster_records_with_sources(table.len(), &scored_pairs, &transitive_cl, link_only_sources, &ccfg);
+    let n = table.len();
+    let mut match_edges: Vec<(RecordId, RecordId)> = Vec::new();
+    let mut cannot_links: FastSet<(u32, u32)> = FastSet::default();
+    for p in &scored_pairs {
+        let (a, b) = if p.left < p.right { (p.left.0, p.right.0) } else { (p.right.0, p.left.0) };
+        if a == b || (b as usize) >= n {
+            continue;
+        }
+        if p.vetoed {
+            cannot_links.insert((a, b));
+        } else if f64::from(p.probability) >= ccfg.match_threshold {
+            match_edges.push((RecordId(a), RecordId(b)));
+        }
+    }
+    let roots = if n > 0 { afforest_wcc(n, &match_edges) } else { Vec::new() };
+    drop(match_edges);
+
+    let comp_key_groups = detect_transitive_cannot_links_on_wcc(n, &roots, model, norm_cols, &mut cannot_links);
+    let link_only_sources = if model.link_mode == LinkMode::LinkOnly {
+        SourceLookup::SourceIds(table.source_ids())
+    } else {
+        SourceLookup::None
+    };
+    let clusters =
+        cluster_records_from_wcc(n, &roots, &scored_pairs, &cannot_links, &comp_key_groups, link_only_sources, &ccfg);
 
     let golden_records =
         if opts.build_golden { build_golden_records(table, &clusters, &model.survivorship) } else { Vec::new() };
 
-    // Select diverse sample pairs (highest matches, borderline review pairs, and vetoed pairs) for Waterfall reports
+    // Select top sample pairs (up to min(5, max_report_waterfalls) vetoed + top non-vetoed) in O(P log K)
+    // without allocating or sorting an O(P) index Vec.
     let mut sample_waterfalls = Vec::new();
     if opts.max_report_waterfalls > 0 && !scored_pairs.is_empty() {
-        let mut indices: Vec<usize> = (0..scored_pairs.len()).collect();
-        indices.sort_by(|&i, &j| {
-            scored_pairs[j]
-                .vetoed
-                .cmp(&scored_pairs[i].vetoed)
-                .then_with(|| scored_pairs[j].probability.total_cmp(&scored_pairs[i].probability))
+        let veto_cap = opts.max_report_waterfalls.min(5);
+        let non_veto_cap = opts.max_report_waterfalls;
+        // Min-heaps keyed by `(prob_bits, Reverse(idx))` keep the highest-probability entries deterministically.
+        let mut veto_heap: BinaryHeap<Reverse<(u32, Reverse<usize>)>> = BinaryHeap::with_capacity(veto_cap + 1);
+        let mut match_heap: BinaryHeap<Reverse<(u32, Reverse<usize>)>> = BinaryHeap::with_capacity(non_veto_cap + 1);
+        for (idx, sp) in scored_pairs.iter().enumerate() {
+            let key = Reverse((sp.probability.to_bits(), Reverse(idx)));
+            if sp.vetoed {
+                if veto_cap > 0 {
+                    if veto_heap.len() < veto_cap {
+                        veto_heap.push(key);
+                    } else if let Some(&top) = veto_heap.peek()
+                        && key < top
+                    {
+                        veto_heap.pop();
+                        veto_heap.push(key);
+                    }
+                }
+            } else if match_heap.len() < non_veto_cap {
+                match_heap.push(key);
+            } else if let Some(&top) = match_heap.peek()
+                && key < top
+            {
+                match_heap.pop();
+                match_heap.push(key);
+            }
+        }
+        let mut veto_picked: Vec<usize> = veto_heap.into_iter().map(|Reverse((_, Reverse(i)))| i).collect();
+        veto_picked.sort_by(|&i, &j| {
+            scored_pairs[j].probability.total_cmp(&scored_pairs[i].probability).then_with(|| i.cmp(&j))
         });
+        let mut match_picked: Vec<usize> = match_heap.into_iter().map(|Reverse((_, Reverse(i)))| i).collect();
+        match_picked.sort_by(|&i, &j| {
+            scored_pairs[j].probability.total_cmp(&scored_pairs[i].probability).then_with(|| i.cmp(&j))
+        });
+
+        let mut picked = Vec::with_capacity(opts.max_report_waterfalls);
+        for idx in veto_picked {
+            if picked.len() < opts.max_report_waterfalls {
+                picked.push(idx);
+            }
+        }
+        for idx in match_picked {
+            if picked.len() < opts.max_report_waterfalls {
+                picked.push(idx);
+            }
+        }
         let col_indices: Vec<Option<usize>> = model.comparisons.iter().map(|c| table.column_index(&c.column)).collect();
         let n_comp = model.comparisons.len();
-
-        // Pick top vetoed (up to 5), top matches, and borderline pairs
-        let mut picked = Vec::new();
-        for &idx in &indices {
-            if scored_pairs[idx].vetoed && picked.len() < 5 {
-                picked.push(idx);
-            }
-        }
-        for &idx in &indices {
-            if !scored_pairs[idx].vetoed && picked.len() < opts.max_report_waterfalls {
-                picked.push(idx);
-            }
-        }
         for idx in picked {
             let sp = scored_pairs[idx];
             let mut ln = Vec::with_capacity(n_comp);
@@ -155,14 +206,18 @@ pub fn run_resolution_with_norm(
     Ok(ResolutionOutput { blocking_stats, scored_pairs, clusters, golden_records, sample_waterfalls, tf_table })
 }
 
-/// Inspect initial WCC components for hard `cannot-link` conflicts between pairs that were never
+/// Inspect precomputed WCC components for hard `cannot-link` conflicts between pairs that were never
 /// directly compared by blocking (e.g., transitive chain `A(IIN1) -- B(missing IIN) -- C(IIN2)`).
-fn detect_transitive_cannot_links(
+///
+/// Uses O(k) `ConflictKeyGroups` for `IinBin`/`Exact` `cannot_link_on_mismatch` rules (avoiding quadratic
+/// pair explosion on large components) and pairwise/representative checks for general level-based rules.
+fn detect_transitive_cannot_links_on_wcc(
     n: usize,
+    roots: &[u32],
     model: &ModelSpec,
     norm_cols: &NormalizedColumns,
-    scored_pairs: &[ScoredPair],
-) -> Vec<(RecordId, RecordId)> {
+    cannot_links: &mut FastSet<(u32, u32)>,
+) -> FastMap<u32, ConflictKeyGroups> {
     let cl_rules: Vec<usize> = model
         .comparisons
         .iter()
@@ -170,27 +225,12 @@ fn detect_transitive_cannot_links(
         .filter(|(_, r)| r.cannot_link_on_mismatch || r.levels.iter().any(|l| l.cannot_link))
         .map(|(idx, _)| idx)
         .collect();
-    if n < 2 || cl_rules.is_empty() || scored_pairs.is_empty() {
-        return Vec::new();
+    if n < 2 || cl_rules.is_empty() || roots.len() != n {
+        return FastMap::default();
     }
 
-    let mut match_edges: Vec<(RecordId, RecordId)> = Vec::new();
-    let mut already_vetoed: FastSet<(u32, u32)> = FastSet::default();
-    for p in scored_pairs {
-        let (a, b) = if p.left < p.right { (p.left, p.right) } else { (p.right, p.left) };
-        if p.vetoed {
-            already_vetoed.insert((a.0, b.0));
-        } else if f64::from(p.probability) >= model.match_threshold && a != b {
-            match_edges.push((a, b));
-        }
-    }
-    if match_edges.is_empty() {
-        return Vec::new();
-    }
-
-    let roots = afforest_wcc(n, &match_edges);
     let mut root_sizes = vec![0u32; n];
-    for &r in &roots {
+    for &r in roots {
         root_sizes[r as usize] += 1;
     }
     let mut comp_groups: FastMap<u32, Vec<u32>> = FastMap::default();
@@ -201,8 +241,8 @@ fn detect_transitive_cannot_links(
         }
     }
 
-    let mut extra: Vec<(RecordId, RecordId)> = Vec::new();
-    for members in comp_groups.values() {
+    let mut comp_key_groups: FastMap<u32, ConflictKeyGroups> = FastMap::default();
+    for (root, members) in &comp_groups {
         if members.len() < 2 {
             continue;
         }
@@ -212,82 +252,67 @@ fn detect_transitive_cannot_links(
                 && rule.swap_column.is_none()
                 && matches!(rule.comparator, ComparatorKind::IinBin | ComparatorKind::Exact)
             {
-                // O(k) fast path: collect members with a valid populated key; emit conflicts only if >= 2 distinct keys exist.
-                let mut populated: Vec<(u32, String)> = Vec::new();
-                let mut first_val: Option<&str> = None;
+                // O(k) fast path: store canonical value hashes per populated member instead of O(k^2) pairs.
+                let mut populated: Vec<(u32, u64)> = Vec::new();
+                let mut first_hash: Option<u64> = None;
                 let mut has_conflict = false;
                 for &rid in members {
                     let v = norm_cols.get(c_idx, RecordId(rid));
                     if v.is_empty() {
                         continue;
                     }
-                    let canonical = if rule.comparator == ComparatorKind::IinBin {
+                    let h = if rule.comparator == ComparatorKind::IinBin {
                         match validate_iin_bin(v) {
-                            Some(info) => info.normalized,
+                            Some(info) => fnv1a_64(info.normalized.as_bytes()),
                             None => continue,
                         }
                     } else {
-                        v.to_string()
+                        fnv1a_64(v.as_bytes())
                     };
-                    populated.push((rid, canonical));
-                }
-                for (_, val) in &populated {
-                    match first_val {
-                        None => first_val = Some(val.as_str()),
-                        Some(f) if f != val.as_str() => {
-                            has_conflict = true;
-                            break;
-                        }
+                    match first_hash {
+                        None => first_hash = Some(h),
+                        Some(f) if f != h => has_conflict = true,
                         _ => {}
                     }
+                    populated.push((rid, h));
                 }
                 if has_conflict {
-                    for i in 0..populated.len() {
-                        for j in (i + 1)..populated.len() {
-                            if populated[i].1 != populated[j].1 {
-                                let (a, b) = if populated[i].0 < populated[j].0 {
-                                    (populated[i].0, populated[j].0)
-                                } else {
-                                    (populated[j].0, populated[i].0)
-                                };
-                                if !already_vetoed.contains(&(a, b)) {
-                                    already_vetoed.insert((a, b));
-                                    extra.push((RecordId(a), RecordId(b)));
-                                }
-                            }
-                        }
+                    comp_key_groups.entry(*root).or_default().push(populated);
+                }
+            } else if rule.cannot_link_on_mismatch || rule.levels.iter().any(|l| l.cannot_link) {
+                // Group identical normalized (+swap) values so distinct-value conflict checks scale cleanly
+                // even when a WCC has > 512 records sharing a small set of dates/values.
+                let mut by_val: FastMap<(&str, Option<&str>), Vec<u32>> = FastMap::default();
+                for &rid in members {
+                    let r = RecordId(rid);
+                    let v = norm_cols.get(c_idx, r);
+                    if !v.is_empty() {
+                        by_val.entry((v, norm_cols.get_swap(c_idx, r))).or_default().push(rid);
                     }
                 }
-            } else if (rule.cannot_link_on_mismatch || rule.levels.iter().any(|l| l.cannot_link))
-                && members.len() <= 512
-            {
-                for i in 0..members.len() {
-                    let a = RecordId(members[i]);
-                    let va = norm_cols.get(c_idx, a);
-                    if va.is_empty() {
-                        continue;
-                    }
-                    for &mb in &members[(i + 1)..] {
-                        let b = RecordId(mb);
-                        let vb = norm_cols.get(c_idx, b);
-                        if vb.is_empty() {
-                            continue;
-                        }
+                let groups: Vec<_> = by_val.into_iter().collect();
+                // Compare distinct value groups (capped at 4096 distinct values to guarantee bounded latency)
+                let g_lim = groups.len().min(4096);
+                for (gi, ((va, sa), rids_a)) in groups.iter().take(g_lim).enumerate() {
+                    let rep_a = RecordId(rids_a[0]);
+                    for ((vb, sb), rids_b) in groups.iter().take(g_lim).skip(gi + 1) {
+                        let rep_b = RecordId(rids_b[0]);
                         if evaluate_comparison_ext(
                             rule,
                             va,
                             vb,
-                            norm_cols.is_valid_iin(c_idx, a),
-                            norm_cols.is_valid_iin(c_idx, b),
-                            norm_cols.get_swap(c_idx, a),
-                            norm_cols.get_swap(c_idx, b),
+                            norm_cols.is_valid_iin(c_idx, rep_a),
+                            norm_cols.is_valid_iin(c_idx, rep_b),
+                            *sa,
+                            *sb,
                         )
                         .vetoed
                         {
-                            let (lo, hi) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
-                            if !already_vetoed.contains(&(lo, hi)) {
-                                already_vetoed.insert((lo, hi));
-                                extra.push((RecordId(lo), RecordId(hi)));
+                            for &ra in rids_a {
+                                for &rb in rids_b {
+                                    let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                                    cannot_links.insert((lo, hi));
+                                }
                             }
                         }
                     }
@@ -295,7 +320,7 @@ fn detect_transitive_cannot_links(
             }
         }
     }
-    extra
+    comp_key_groups
 }
 
 /// Pairwise accuracy metrics evaluated against planted ground-truth entity labels.
@@ -524,7 +549,7 @@ pub fn generate_synthetic_kz_dataset(num_records: usize, seed: u64) -> (RecordTa
         rng = splitmix64(rng);
         let ci = (rng as usize) % CITIES.len();
         rng = splitmix64(rng);
-        let year = 1965 + ((rng as i32).abs() % 38);
+        let year = 1965 + (rng % 38) as i32;
         let month = 1 + ((rng >> 8) as u8 % 12);
         let day = 1 + ((rng >> 16) as u8 % 28);
         let gender_digit = if fi < 10 {

@@ -275,3 +275,33 @@ def test_fluent_model_dsl_presets_golden_train_explain_and_batch(tmp_path: Path)
         assert pair_expl["decision"] == "match"
         assert "rmatch Waterfall" in pair_expl._repr_html_()
 
+        # Index.explain_records (with index model + POD TF), top_k=0, open_bytes zero-copy
+        rec_expl = idx.explain_records(
+            {"first_name": "Nurlan", "last_name": "Akhmetov", "dob": "1990-05-14", "email": "n.akhmetov@gmail.com"},
+            {"first_name": "Akhmetov", "last_name": "Nurlan", "dob": "1990-05-14", "email": "nakhmetov+work@gmail.com"},
+        )
+        assert rec_expl["decision"] == "match"
+        zero_hits = idx.match({"first_name": "Nurlan", "last_name": "Akhmetov"}, top_k=0, min_probability=0.0)
+        assert zero_hits["hits"] == []
+
+    with rmatch.Index.open_bytes(idx_path.read_bytes(), verify_mode="full") as mem_idx:
+        assert mem_idx.record_count == 4
+
+    # _clean_scalar encodes Python list/tuple as JSON for AliasKzRuLat, anti_chaining preserves thresholds,
+    # Model.link_mode + train(link_only) works cleanly, and dedupe supports dataset/force_external_spill/build_golden
+    assert rmatch._clean_scalar(["Нұрлан", "Nurlan"]) == '["Нұрлан", "Nurlan"]'
+    assert rmatch._clean_scalar([]) == ""
+    m_ac = rmatch.Model.person_kz().anti_chaining(cut_threshold=0.72, missing_edge_penalty=0.15).anti_chaining(enabled=False)
+    assert m_ac.to_dict()["anti_chaining"] is False
+    assert abs(m_ac.to_dict()["anti_chaining_cut_threshold"] - 0.72) < 1e-9
+    assert abs(m_ac.to_dict()["anti_chaining_missing_edge_penalty"] - 0.15) < 1e-9
+
+    m_link = custom.link_mode("link_only")
+    assert m_link.to_dict()["link_mode"] == "link_only"
+    trained_from_link = rmatch.train(tbl, model=m_link, max_iters=5, u_sample_pairs=200)
+    assert trained_from_link.model.to_dict()["link_mode"] == "dedupe"
+
+    res_no_gold = rmatch.dedupe(tbl, model=custom, dataset="custom_ds", force_external_spill=True, build_golden=False)
+    assert res_no_gold.golden.num_rows == 0
+    assert res_no_gold.clusters.num_rows == 4
+

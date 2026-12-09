@@ -60,6 +60,9 @@ use crate::storage::{ClusterId, RecordId, RecordTable};
 pub const RMATCH_MAGIC: &[u8; 8] = b"RMATCH01";
 /// Current `RMATCH01` binary format version.
 pub const RMATCH_FORMAT_VERSION: u32 = 1;
+/// Incompatible header flag indicating zero-copy POD TF sections (`41`–`43`) replace legacy
+/// `TfDictSection` entries (ensures older v0.1 readers fail cleanly instead of mis-scoring TF).
+pub const INCOMPAT_FLAG_POD_TF: u32 = 1 << 0;
 /// Compatible header flag indicating CRC32C checksums.
 pub const COMPAT_FLAG_CHECKSUM_CRC32C: u32 = 1 << 17;
 /// Section directory flag marking an optional section.
@@ -611,10 +614,6 @@ impl RmatchIndex {
                 return Err(e);
             }
         };
-        #[cfg(windows)]
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
@@ -694,10 +693,12 @@ impl RmatchIndex {
             cursor = align_up(offset + sec.bytes.len() as u64, SECTION_ALIGN);
         }
 
+        let header_flags =
+            COMPAT_FLAG_CHECKSUM_CRC32C | if tf_col_meta_slice.is_empty() { 0 } else { INCOMPAT_FLAG_POD_TF };
         let mut hdr = Vec::with_capacity(dir_end + 8);
         hdr.extend_from_slice(RMATCH_MAGIC);
         hdr.extend_from_slice(&RMATCH_FORMAT_VERSION.to_le_bytes());
-        hdr.extend_from_slice(&COMPAT_FLAG_CHECKSUM_CRC32C.to_le_bytes());
+        hdr.extend_from_slice(&header_flags.to_le_bytes());
         hdr.extend_from_slice(&self.provenance.record_count.to_le_bytes());
         hdr.extend_from_slice(&self.provenance.cluster_count.to_le_bytes());
         hdr.extend_from_slice(&self.provenance.created_at.to_le_bytes());
@@ -848,30 +849,41 @@ impl RmatchIndex {
             return Err(io::Error::new(ErrorKind::InvalidData, format!("RMATCH01: unsupported version {version}")));
         }
         let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
-        if (flags & 0x0000_FFFF) != 0 {
+        let incompat = flags & 0x0000_FFFF;
+        if (incompat & !INCOMPAT_FLAG_POD_TF) != 0 {
             return Err(bad("unknown incompatible header flags"));
         }
+        let require_pod_tf = (incompat & INCOMPAT_FLAG_POD_TF) != 0;
         let record_count = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let cluster_count = u32::from_le_bytes(raw[20..24].try_into().unwrap());
         let created_at = i64::from_le_bytes(raw[24..32].try_into().unwrap());
         let section_count = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
-        let dataset_len = u32::from_le_bytes(raw[36..40].try_into().unwrap()) as usize;
+        let dataset_len_u64 = u64::from(u32::from_le_bytes(raw[36..40].try_into().unwrap()));
 
         if section_count > MAX_SECTION_COUNT {
             return Err(bad("section_count exceeds limit"));
         }
-        let header_end = align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8) as usize;
-        let dir_end = header_end + section_count * DIR_ENTRY_BYTES;
-        if dir_end + 8 > raw.len() {
+        let dataset_end_u64 =
+            (HEADER_FIXED_BYTES as u64).checked_add(dataset_len_u64).ok_or_else(|| bad("dataset_len overflow"))?;
+        let header_end_u64 = align_up(dataset_end_u64, 8);
+        let dir_bytes_u64 =
+            (section_count as u64).checked_mul(DIR_ENTRY_BYTES as u64).ok_or_else(|| bad("directory size overflow"))?;
+        let dir_end_u64 = header_end_u64.checked_add(dir_bytes_u64).ok_or_else(|| bad("directory end overflow"))?;
+        let meta_end_u64 = dir_end_u64.checked_add(8).ok_or_else(|| bad("header crc end overflow"))?;
+        let dataset_end = usize::try_from(dataset_end_u64).map_err(|_| bad("dataset_len exceeds usize"))?;
+        let header_end = usize::try_from(header_end_u64).map_err(|_| bad("header_end exceeds usize"))?;
+        let dir_end = usize::try_from(dir_end_u64).map_err(|_| bad("dir_end exceeds usize"))?;
+        let meta_end = usize::try_from(meta_end_u64).map_err(|_| bad("meta_end exceeds usize"))?;
+        if meta_end > raw.len() {
             return Err(bad("truncated header/directory"));
         }
-        let stored_hdr_crc = u64::from_le_bytes(raw[dir_end..dir_end + 8].try_into().unwrap());
+        let stored_hdr_crc = u64::from_le_bytes(raw[dir_end..meta_end].try_into().unwrap());
         let actual_hdr_crc = u64::from(crc32c(&raw[0..dir_end]));
         if stored_hdr_crc != actual_hdr_crc {
             return Err(bad("header/directory CRC32C mismatch"));
         }
 
-        let dataset = std::str::from_utf8(&raw[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + dataset_len])
+        let dataset = std::str::from_utf8(&raw[HEADER_FIXED_BYTES..dataset_end])
             .map_err(|_| bad("invalid UTF-8 dataset tag"))?
             .to_string();
 
@@ -941,6 +953,8 @@ impl RmatchIndex {
                 backing.region::<u32>(e_c)?,
                 TfTable::default(),
             )
+        } else if require_pod_tf {
+            return Err(bad("INCOMPAT_FLAG_POD_TF set but POD TF sections 41-43 are missing"));
         } else {
             let legacy = TfTable::from_bytes(slice_of(SectionKind::TfDictSection)?)?;
             (Region::empty(), Region::empty(), Region::empty(), legacy)
@@ -993,32 +1007,41 @@ impl RmatchIndex {
                 (Region::empty(), Region::empty(), Region::owned(vec![0u64]), Region::empty())
             };
 
-        let n = record_count as usize;
-        let c = cluster_count as usize;
+        let n = usize::try_from(record_count).map_err(|_| bad("record_count exceeds usize"))?;
+        let c = usize::try_from(cluster_count).map_err(|_| bad("cluster_count exceeds usize"))?;
+        let n_plus_1 = n.checked_add(1).ok_or_else(|| bad("record_count + 1 overflow"))?;
+        let c_plus_1 = c.checked_add(1).ok_or_else(|| bad("cluster_count + 1 overflow"))?;
         let n_passes = model_payload.model.blocking.len();
+        let n_passes_2 = n_passes.checked_mul(2).ok_or_else(|| bad("blocking passes overflow"))?;
         let n_comp = model_payload.model.comparisons.len();
+        let n_comp_3 = n_comp.checked_mul(3).ok_or_else(|| bad("comparison count overflow"))?;
         let n_raw_cols = model_payload.column_names.len();
         let norm_slots = n_comp.checked_mul(n).ok_or_else(|| bad("norm slots overflow"))?;
+        let norm_slots_1 = norm_slots.checked_add(1).ok_or_else(|| bad("norm slots + 1 overflow"))?;
         let cold_slots = n_raw_cols.checked_mul(n).ok_or_else(|| bad("cold slots overflow"))?;
+        let cold_slots_1 = cold_slots.checked_add(1).ok_or_else(|| bad("cold slots + 1 overflow"))?;
+        let posting_keys_1 =
+            block_posting_keys.len().checked_add(1).ok_or_else(|| bad("block_posting_keys + 1 overflow"))?;
+        let snm_recs_1 = snm_recs.len().checked_add(1).ok_or_else(|| bad("snm_recs + 1 overflow"))?;
 
         let has_pod_tf = !tf_col_meta.is_empty();
         if record_to_cluster.len() != n
-            || cluster_off.len() != c + 1
+            || cluster_off.len() != c_plus_1
             || cluster_members.len() != n
             || cluster_confidence.len() != c
-            || key_off.len() != n + 1
+            || key_off.len() != n_plus_1
             || key_hashes.len() != n
             || key_ids.len() != n
             || source_ids.len() != n
-            || norm_off.len() != norm_slots + 1
-            || cold_off.len() != cold_slots + 1
-            || block_pass_ranges.len() != n_passes * 2
-            || block_fence_ranges.len() != n_passes * 2
-            || block_posting_off.len() != block_posting_keys.len() + 1
-            || (has_pod_tf && (tf_col_meta.len() != n_comp * 3 || tf_hashes.len() != tf_counts.len()))
+            || norm_off.len() != norm_slots_1
+            || cold_off.len() != cold_slots_1
+            || block_pass_ranges.len() != n_passes_2
+            || block_fence_ranges.len() != n_passes_2
+            || block_posting_off.len() != posting_keys_1
+            || (has_pod_tf && (tf_col_meta.len() != n_comp_3 || tf_hashes.len() != tf_counts.len()))
             || (!has_pod_tf && tf_table.per_comparison.len() != n_comp)
-            || (!snm_pass_ranges.is_empty() && snm_pass_ranges.len() != n_passes * 2)
-            || snm_key_off.len() != snm_recs.len() + 1
+            || (!snm_pass_ranges.is_empty() && snm_pass_ranges.len() != n_passes_2)
+            || snm_key_off.len() != snm_recs_1
         {
             return Err(bad("structural length mismatch"));
         }
@@ -1299,7 +1322,7 @@ impl RmatchIndex {
             }
         }
         let win_lo = lo_eq.saturating_sub(window);
-        let win_hi = (hi_eq + window).min(len);
+        let win_hi = hi_eq.saturating_add(window).min(len);
         &self.snm_recs[start + win_lo..start + win_hi]
     }
 
@@ -1675,6 +1698,7 @@ pub(crate) fn encode_empty_legacy_tf_header(tf_col_meta: &[u64], n_comp: usize) 
 /// Never buffers the full index file in RAM.
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub(crate) struct StreamingRmatchWriter {
+    file: Option<io::BufWriter<File>>,
     tmp_path: std::path::PathBuf,
     final_path: std::path::PathBuf,
     dataset: String,
@@ -1682,9 +1706,20 @@ pub(crate) struct StreamingRmatchWriter {
     cluster_count: u32,
     created_at: i64,
     expected_sections: usize,
-    file: io::BufWriter<File>,
     cursor: u64,
     entries: Vec<DirEntry>,
+    finished: bool,
+}
+
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+impl Drop for StreamingRmatchWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            // Close file handle before deleting temp file (required on Windows).
+            drop(self.file.take());
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
@@ -1718,9 +1753,14 @@ impl StreamingRmatchWriter {
         let dir_end = header_end + expected_sections * DIR_ENTRY_BYTES;
         let meta_end = (dir_end + 8) as u64;
         let first_sec_off = align_up(meta_end, SECTION_ALIGN);
-        write_zeros(&mut w, first_sec_off as usize)?;
+        if let Err(e) = write_zeros(&mut w, first_sec_off as usize) {
+            drop(w);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
 
         Ok(Self {
+            file: Some(w),
             tmp_path,
             final_path: final_path.to_path_buf(),
             dataset: dataset.to_string(),
@@ -1728,9 +1768,9 @@ impl StreamingRmatchWriter {
             cluster_count,
             created_at: now_unix(),
             expected_sections,
-            file: w,
             cursor: first_sec_off,
             entries: Vec::with_capacity(expected_sections),
+            finished: false,
         })
     }
 
@@ -1746,9 +1786,10 @@ impl StreamingRmatchWriter {
         elem_len: u64,
         reader: &mut R,
     ) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("StreamingRmatchWriter already closed"))?;
         let aligned = align_up(self.cursor, SECTION_ALIGN);
         if aligned > self.cursor {
-            write_zeros(&mut self.file, (aligned - self.cursor) as usize)?;
+            write_zeros(file, (aligned - self.cursor) as usize)?;
             self.cursor = aligned;
         }
         let offset = self.cursor;
@@ -1762,7 +1803,7 @@ impl StreamingRmatchWriter {
                 break;
             }
             crc = crc32c_update(crc, &buf[..n]);
-            self.file.write_all(&buf[..n])?;
+            file.write_all(&buf[..n])?;
             written += n as u64;
         }
         if written != expected_bytes {
@@ -1782,14 +1823,15 @@ impl StreamingRmatchWriter {
     where
         F: FnOnce(&mut CrcStreamWriter<'_>) -> io::Result<()>,
     {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("StreamingRmatchWriter already closed"))?;
         let aligned = align_up(self.cursor, SECTION_ALIGN);
         if aligned > self.cursor {
-            write_zeros(&mut self.file, (aligned - self.cursor) as usize)?;
+            write_zeros(file, (aligned - self.cursor) as usize)?;
             self.cursor = aligned;
         }
         let offset = self.cursor;
         let expected_bytes = elem_len.saturating_mul(u64::from(elem_size));
-        let mut sw = CrcStreamWriter { inner: &mut self.file, crc: 0, written: 0 };
+        let mut sw = CrcStreamWriter { inner: file, crc: 0, written: 0 };
         f(&mut sw)?;
         let written = sw.written;
         let crc = sw.crc;
@@ -1807,7 +1849,6 @@ impl StreamingRmatchWriter {
 
     pub(crate) fn finish(mut self) -> io::Result<u64> {
         if self.entries.len() != self.expected_sections {
-            let _ = fs::remove_file(&self.tmp_path);
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 format!(
@@ -1817,13 +1858,17 @@ impl StreamingRmatchWriter {
                 ),
             ));
         }
+        let mut bw = self.file.take().ok_or_else(|| io::Error::other("StreamingRmatchWriter already closed"))?;
         let final_aligned = align_up(self.cursor, SECTION_ALIGN);
         if final_aligned > self.cursor {
-            write_zeros(&mut self.file, (final_aligned - self.cursor) as usize)?;
+            write_zeros(&mut bw, (final_aligned - self.cursor) as usize)?;
             self.cursor = final_aligned;
         }
-        self.file.flush()?;
-        let mut raw_file = self.file.into_inner().map_err(io::IntoInnerError::into_error)?;
+        bw.flush()?;
+        let mut raw_file = bw.into_inner().map_err(io::IntoInnerError::into_error)?;
+
+        let has_pod_tf = self.entries.iter().any(|e| e.kind == SectionKind::TfColMeta as u32 && e.elem_len > 0);
+        let header_flags = COMPAT_FLAG_CHECKSUM_CRC32C | if has_pod_tf { INCOMPAT_FLAG_POD_TF } else { 0 };
 
         let dataset_bytes = self.dataset.as_bytes();
         let header_end = align_up((HEADER_FIXED_BYTES + dataset_bytes.len()) as u64, 8) as usize;
@@ -1831,7 +1876,7 @@ impl StreamingRmatchWriter {
         let mut hdr = Vec::with_capacity(dir_end + 8);
         hdr.extend_from_slice(RMATCH_MAGIC);
         hdr.extend_from_slice(&RMATCH_FORMAT_VERSION.to_le_bytes());
-        hdr.extend_from_slice(&COMPAT_FLAG_CHECKSUM_CRC32C.to_le_bytes());
+        hdr.extend_from_slice(&header_flags.to_le_bytes());
         hdr.extend_from_slice(&self.record_count.to_le_bytes());
         hdr.extend_from_slice(&self.cluster_count.to_le_bytes());
         hdr.extend_from_slice(&self.created_at.to_le_bytes());
@@ -1855,14 +1900,8 @@ impl StreamingRmatchWriter {
         raw_file.flush()?;
         drop(raw_file);
 
-        #[cfg(windows)]
-        if self.final_path.exists() {
-            let _ = fs::remove_file(&self.final_path);
-        }
-        if let Err(e) = fs::rename(&self.tmp_path, &self.final_path) {
-            let _ = fs::remove_file(&self.tmp_path);
-            return Err(e);
-        }
+        fs::rename(&self.tmp_path, &self.final_path)?;
+        self.finished = true;
         Ok(self.cursor)
     }
 }
@@ -2323,5 +2362,15 @@ mod tests {
         assert!(!upgraded.tf_col_meta.is_empty());
         let r_upg = upgraded.match_record(&q, 5, 0.1);
         assert!((r_mod.hits[0].match_weight - r_upg.hits[0].match_weight).abs() < 1e-9);
+        // Header flags must advertise INCOMPAT_FLAG_POD_TF so v0.1 readers fail closed instead of mis-scoring TF.
+        let hdr_flags = u32::from_le_bytes(upgraded_bytes[12..16].try_into().unwrap());
+        assert_ne!(hdr_flags & INCOMPAT_FLAG_POD_TF, 0);
+
+        // Malicious dataset_len = u32::MAX must be rejected cleanly without overflow/panic (even on wasm32).
+        let mut crafted = vec![0u8; 64];
+        crafted[0..8].copy_from_slice(RMATCH_MAGIC);
+        crafted[8..12].copy_from_slice(&RMATCH_FORMAT_VERSION.to_le_bytes());
+        crafted[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(RmatchIndex::open_bytes(&crafted, VerifyMode::HeaderOnly).is_err());
     }
 }

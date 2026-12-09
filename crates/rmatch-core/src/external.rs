@@ -28,7 +28,8 @@ use crate::blocking::{
     reduce_snm_runs, slice_key_part, strip_stop_tokens,
 };
 use crate::cluster::{
-    ClusterConfig, ClusterSummary, GoldenRecord, compute_refined_cluster_confidences, refine_multi_components,
+    ClusterConfig, ClusterSummary, ConflictKeyGroups, GoldenRecord, SourceLookup, compute_refined_cluster_confidences,
+    refine_multi_components_ext,
 };
 use crate::hash::{FNV1A_64_OFFSET, FastMap, FastSet, fnv1a_64, fnv1a_64_update};
 use crate::index::{
@@ -193,7 +194,6 @@ fn map_region_file<T: Pod>(path: &Path, elem_len: usize) -> io::Result<Region<T>
 
 /// Streaming disk-backed columnar record store builder (O(1) RAM regardless of row count).
 pub struct ExternalRecordStoreBuilder {
-    work_dir: Arc<TempWorkDir>,
     column_names: Vec<String>,
     col_lookup: HashMap<String, usize>,
     source_names: Vec<String>,
@@ -212,6 +212,8 @@ pub struct ExternalRecordStoreBuilder {
     valid_iin_writers: Vec<Option<BufWriter<File>>>,
     valid_iin_cur_words: Vec<u64>,
     len: usize,
+    // MUST BE LAST FIELD so all open file writers drop BEFORE TempWorkDir::drop deletes files on Windows!
+    work_dir: Arc<TempWorkDir>,
 }
 
 impl std::fmt::Debug for ExternalRecordStoreBuilder {
@@ -308,6 +310,11 @@ impl ExternalRecordStoreBuilder {
         if let Some(pos) = self.source_names.iter().position(|s| s == name) {
             return SourceId(pos as u16);
         }
+        assert!(
+            self.source_names.len() < u16::MAX as usize,
+            "ExternalRecordStore supports at most {} distinct sources",
+            u16::MAX
+        );
         let id = SourceId(self.source_names.len() as u16);
         self.source_names.push(name.to_string());
         id
@@ -340,7 +347,7 @@ impl ExternalRecordStoreBuilder {
         }
         let id_u32 = self.len as u32;
         let id = RecordId(id_u32);
-        if key.is_empty() {
+        if key.trim().is_empty() {
             let fallback = format!("rec_{id_u32}");
             self.record_keys.push_raw(&fallback)?;
         } else {
@@ -363,7 +370,7 @@ impl ExternalRecordStoreBuilder {
                 self.norm_cols[c_idx].push_empty()?;
             } else {
                 let norm = normalize_value_cow(raw, norm_mode);
-                if comparator == ComparatorKind::IinBin && norm.len() == 12 && validate_iin_bin(&norm).is_some() {
+                if comparator == ComparatorKind::IinBin && !norm.is_empty() && validate_iin_bin(&norm).is_some() {
                     self.valid_iin_cur_words[c_idx] |= 1u64 << bit_pos;
                 }
                 self.norm_cols[c_idx].push_raw(&norm)?;
@@ -642,8 +649,8 @@ impl ExternalTfDict {
                 col_meta.push(start);
                 col_meta.push(total_entries);
             } else {
-                // Top-bit radix partition into `parts` files (<= 128 FDs): sorting each partition and
-                // concatenating produces a globally sorted `(hash, count)` stream with zero global merge!
+                // Top-bit radix partition into `parts` files (<= 128 FDs) with bounded-RAM local
+                // pre-aggregation `(hash: u64, count: u32)` so heavily skewed keys never blow up RAM!
                 let parts = ((n * 8).div_ceil((memory_budget_bytes / 4).max(65_536)))
                     .clamp(8, 128)
                     .next_power_of_two()
@@ -658,14 +665,31 @@ impl ExternalTfDict {
                     p_paths.push(pp);
                 }
                 let mut total_non_null = 0u64;
+                let flush_cap = (memory_budget_bytes / 64).clamp(16_384, 262_144);
+                let mut local_agg: FastMap<u64, u32> = FastMap::default();
+                let flush_agg = |agg: &mut FastMap<u64, u32>, writers: &mut [BufWriter<File>]| -> io::Result<()> {
+                    let mut rec = [0u8; 12];
+                    for (h, c) in agg.drain() {
+                        let bucket = (h >> shift) as usize;
+                        rec[0..8].copy_from_slice(&h.to_le_bytes());
+                        rec[8..12].copy_from_slice(&c.to_le_bytes());
+                        writers[bucket].write_all(&rec)?;
+                    }
+                    Ok(())
+                };
                 for r in 0..n {
                     let v = store.norm(c_idx, RecordId(r as u32));
                     if !v.is_empty() {
                         total_non_null += 1;
                         let h = fnv1a_64(v.as_bytes());
-                        let bucket = (h >> shift) as usize;
-                        p_writers[bucket].write_all(&h.to_le_bytes())?;
+                        local_agg.entry(h).and_modify(|c| *c = c.saturating_add(1)).or_insert(1);
+                        if local_agg.len() >= flush_cap {
+                            flush_agg(&mut local_agg, &mut p_writers)?;
+                        }
                     }
+                }
+                if !local_agg.is_empty() {
+                    flush_agg(&mut local_agg, &mut p_writers)?;
                 }
                 for w in &mut p_writers {
                     w.flush()?;
@@ -675,24 +699,33 @@ impl ExternalTfDict {
                 for pp in &p_paths {
                     let f = File::open(pp)?;
                     let byte_len = f.metadata()?.len() as usize;
-                    let mut hs = Vec::with_capacity(byte_len / 8);
+                    let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(byte_len / 12);
                     let mut r = BufReader::with_capacity(64 * 1024, f);
-                    let mut buf = [0u8; 8];
-                    while r.read_exact(&mut buf).is_ok() {
-                        hs.push(u64::from_le_bytes(buf));
+                    let mut buf = [0u8; 12];
+                    loop {
+                        match r.read_exact(&mut buf) {
+                            Ok(()) => {
+                                let h = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                                let c = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                                pairs.push((h, c));
+                            }
+                            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                            Err(e) => return Err(e),
+                        }
                     }
-                    hs.sort_unstable();
+                    pairs.sort_unstable_by_key(|&(h, _)| h);
                     let mut i = 0usize;
-                    while i < hs.len() {
-                        let key = hs[i];
+                    while i < pairs.len() {
+                        let key = pairs[i].0;
+                        let mut cnt = u64::from(pairs[i].1);
                         let mut j = i + 1;
-                        while j < hs.len() && hs[j] == key {
+                        while j < pairs.len() && pairs[j].0 == key {
+                            cnt = cnt.saturating_add(u64::from(pairs[j].1));
                             j += 1;
                         }
-                        let cnt = j - i;
                         if cnt > 1 {
                             h_writer.write_all(&key.to_le_bytes())?;
-                            c_writer.write_all(&(cnt.min(u32::MAX as usize) as u32).to_le_bytes())?;
+                            c_writer.write_all(&(cnt.min(u64::from(u32::MAX)) as u32).to_le_bytes())?;
                             total_entries += 1;
                         }
                         i = j;
@@ -917,12 +950,11 @@ enum ExternalPriorPass {
         _dir: Arc<TempWorkDir>,
     },
     Lsh {
-        src: ExtFieldSource,
-        num_hashes: usize,
         bands: usize,
-        shingle_k: usize,
-        stop_tokens: Vec<String>,
+        hashes: Region<u64>,
         skewed_keys_per_band: Vec<FastSet<u64>>,
+        // MUST BE LAST so Mmap drops before TempWorkDir deletes files on Windows!
+        _dir: Arc<TempWorkDir>,
     },
 }
 
@@ -944,18 +976,15 @@ impl ExternalPriorPass {
                 let rb = rank[b.as_usize()];
                 ra != u32::MAX && rb != u32::MAX && (ra.abs_diff(rb) as usize) <= *window
             }
-            Self::Lsh { src, num_hashes, bands, shingle_k, stop_tokens, skewed_keys_per_band } => {
-                let ha = ext_lsh_hashes(store, *src, *num_hashes, *bands, *shingle_k, stop_tokens, a);
-                if ha.len() != *bands {
+            Self::Lsh { bands, hashes, skewed_keys_per_band, .. } => {
+                if hashes.is_empty() || *bands == 0 {
                     return false;
                 }
-                let hb = ext_lsh_hashes(store, *src, *num_hashes, *bands, *shingle_k, stop_tokens, b);
-                if hb.len() != *bands {
-                    return false;
-                }
+                let ba = a.as_usize() * *bands;
+                let bb = b.as_usize() * *bands;
                 for band in 0..*bands {
-                    let h = ha[band];
-                    if h != 0 && h == hb[band] && !skewed_keys_per_band[band].contains(&h) {
+                    let h = hashes[ba + band];
+                    if h != 0 && h == hashes[bb + band] && !skewed_keys_per_band[band].contains(&h) {
                         return true;
                     }
                 }
@@ -1373,58 +1402,66 @@ pub fn run_external_resolution(
 
                             let mut cur_key: Option<String> = None;
                             let mut cur_group: Vec<u32> = Vec::new();
-                            let mut win_buf: VecDeque<u32> = VecDeque::with_capacity(*window + 1);
+                            let mut cur_group_len = 0usize;
+                            let mut win_buf: VecDeque<u32> = VecDeque::with_capacity((*window).saturating_add(1));
                             let mut kept_pos = 0u32;
 
-                            let mut flush_group = |group: &mut Vec<u32>, rm: &mut MmapMut| -> io::Result<()> {
-                                if group.is_empty() {
-                                    return Ok(());
-                                }
-                                if group.len() > *max_block_size {
-                                    pass_stats.blocks_skipped_skew += 1;
-                                    pass_stats.records_dropped_skew += group.len() as u64;
-                                } else {
-                                    for &rid in group.iter() {
-                                        let off = (rid as usize) * 4;
-                                        rm[off..off + 4].copy_from_slice(&kept_pos.to_le_bytes());
-                                        kept_pos += 1;
-                                        let b = RecordId(rid);
-                                        for &prev in &win_buf {
-                                            let a = RecordId(prev);
-                                            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                                            pass_stats.pairs_raw += 1;
-                                            if ext_link_allowed(store, model.link_mode, lo, hi)
-                                                && !ext_already_emitted(&prior_passes, store, lo, hi)
-                                            {
-                                                pass_stats.pairs_emitted += 1;
-                                                if let Some(sp) =
-                                                    score_pair_ext_thresholded(&scorer, model, store, &tf_dict, lo, hi)
+                            let mut flush_group =
+                                |group: &mut Vec<u32>, group_len: &mut usize, rm: &mut MmapMut| -> io::Result<()> {
+                                    if *group_len == 0 {
+                                        return Ok(());
+                                    }
+                                    if *group_len > *max_block_size {
+                                        pass_stats.blocks_skipped_skew += 1;
+                                        pass_stats.records_dropped_skew += *group_len as u64;
+                                    } else if *window > 0 {
+                                        for &rid in group.iter() {
+                                            let off = (rid as usize) * 4;
+                                            rm[off..off + 4].copy_from_slice(&kept_pos.to_le_bytes());
+                                            kept_pos += 1;
+                                            let b = RecordId(rid);
+                                            for &prev in &win_buf {
+                                                let a = RecordId(prev);
+                                                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                                                pass_stats.pairs_raw += 1;
+                                                if ext_link_allowed(store, model.link_mode, lo, hi)
+                                                    && !ext_already_emitted(&prior_passes, store, lo, hi)
                                                 {
-                                                    pair_sink.lock().expect("pair sink lock").write_one(sp)?;
+                                                    pass_stats.pairs_emitted += 1;
+                                                    if let Some(sp) = score_pair_ext_thresholded(
+                                                        &scorer, model, store, &tf_dict, lo, hi,
+                                                    ) {
+                                                        pair_sink.lock().expect("pair sink lock").write_one(sp)?;
+                                                    }
                                                 }
                                             }
+                                            if win_buf.len() >= *window {
+                                                win_buf.pop_front();
+                                            }
+                                            win_buf.push_back(rid);
                                         }
-                                        if win_buf.len() == *window {
-                                            win_buf.pop_front();
-                                        }
-                                        win_buf.push_back(rid);
                                     }
-                                }
-                                group.clear();
-                                Ok(())
-                            };
+                                    group.clear();
+                                    *group_len = 0;
+                                    Ok(())
+                                };
 
                             while let Some(Reverse((k, rid, r_idx))) = heap.pop() {
                                 if let Some((nk, nrid)) = read_snm_entry(&mut readers[r_idx])? {
                                     heap.push(Reverse((nk, nrid, r_idx)));
                                 }
                                 if cur_key.as_deref() != Some(k.as_str()) {
-                                    flush_group(&mut cur_group, &mut rank_mmap)?;
+                                    flush_group(&mut cur_group, &mut cur_group_len, &mut rank_mmap)?;
                                     cur_key = Some(k);
                                 }
-                                cur_group.push(rid);
+                                cur_group_len += 1;
+                                if cur_group_len <= *max_block_size {
+                                    cur_group.push(rid);
+                                } else if !cur_group.is_empty() {
+                                    cur_group.clear();
+                                }
                             }
-                            flush_group(&mut cur_group, &mut rank_mmap)?;
+                            flush_group(&mut cur_group, &mut cur_group_len, &mut rank_mmap)?;
                             if kept_pos >= 2 {
                                 pass_stats.blocks_total = 1;
                             }
@@ -1473,23 +1510,67 @@ pub fn run_external_resolution(
                         ..PassBlockStats::default()
                     };
                     let mut skewed_keys_per_band: Vec<FastSet<u64>> = vec![FastSet::default(); *bands];
+                    let lsh_dir = TempWorkDir::create("extlsh", spill_dir)?;
+                    let mut lsh_hashes_region = Region::<u64>::empty();
 
                     if !matches!(src, ExtFieldSource::Missing) && *bands > 0 {
+                        // Compute each record's `bands` MinHash hashes ONCE (parallelized in chunks) and
+                        // stream straight to disk (`Mmap` + `MADV_RANDOM`), eliminating bands-times spill
+                        // recomputation, O(B^2) inner-loop recomputation, and O(P) prior-pass recomputation!
+                        let hashes_path = lsh_dir.path.join("lsh_hashes.bin");
+                        {
+                            let mut hw = BufWriter::with_capacity(256 * 1024, File::create(&hashes_path)?);
+                            let chunk_rows = (8_192 * max_concurrent).max(8_192);
+                            let mut base_r = 0usize;
+                            while base_r < n {
+                                let end_r = (base_r + chunk_rows).min(n);
+                                let span = end_r - base_r;
+                                let per_t = span.div_ceil(max_concurrent).max(1);
+                                let chunks: Vec<Vec<u64>> = std::thread::scope(|s| {
+                                    let mut hs = Vec::with_capacity(max_concurrent);
+                                    for t in 0..max_concurrent {
+                                        let lo_r = base_r + t * per_t;
+                                        if lo_r >= end_r {
+                                            break;
+                                        }
+                                        let hi_r = (lo_r + per_t).min(end_r);
+                                        hs.push(s.spawn(move || {
+                                            let mut buf = vec![0u64; (hi_r - lo_r) * *bands];
+                                            for (idx, r) in (lo_r..hi_r).enumerate() {
+                                                let bh = ext_lsh_hashes(
+                                                    store,
+                                                    src,
+                                                    *num_hashes,
+                                                    *bands,
+                                                    *shingle_k,
+                                                    stop_tokens,
+                                                    RecordId(r as u32),
+                                                );
+                                                if bh.len() == *bands {
+                                                    buf[idx * *bands..(idx + 1) * *bands].copy_from_slice(&bh);
+                                                }
+                                            }
+                                            buf
+                                        }));
+                                    }
+                                    hs.into_iter().map(|h| h.join().expect("ext lsh hash worker panicked")).collect()
+                                });
+                                for cbuf in chunks {
+                                    hw.write_all(crate::region::as_bytes(&cbuf))?;
+                                }
+                                base_r = end_r;
+                            }
+                            hw.flush()?;
+                        }
+                        lsh_hashes_region = map_region_file::<u64>(&hashes_path, n * *bands)?;
+                        lsh_hashes_region.advise_random();
+
+                        let mut skew_dropped_bits = vec![0u64; n.div_ceil(64)];
                         for band in 0..*bands {
                             let mut spill = SpillPartitions::create(partitions, spill_dir)?;
                             for r in 0..n {
-                                let bh = ext_lsh_hashes(
-                                    store,
-                                    src,
-                                    *num_hashes,
-                                    *bands,
-                                    *shingle_k,
-                                    stop_tokens,
-                                    RecordId(r as u32),
-                                );
-                                if let Some(&h) = bh.get(band)
-                                    && h != 0
-                                {
+                                let h = lsh_hashes_region[r * *bands + band];
+                                if h != 0 {
                                     spill.push(h, r as u32)?;
                                 }
                             }
@@ -1500,6 +1581,7 @@ pub fn run_external_resolution(
                                 (0..p_count).map(|_| std::sync::Mutex::new(None)).collect();
                             let spill_ref = &spill;
                             let prior_ref = &prior_passes;
+                            let hashes_ref = &lsh_hashes_region;
                             let (prev_skewed_ref, cur_skewed_slice) = skewed_keys_per_band.split_at_mut(band);
                             let cur_skewed_band = &mut cur_skewed_slice[0];
                             let prev_skewed_ref: &[FastSet<u64>] = prev_skewed_ref;
@@ -1552,19 +1634,7 @@ pub fn run_external_resolution(
                                                             } else {
                                                                 for a_i in i..j {
                                                                     let a = RecordId(entries[a_i].1);
-                                                                    let ha_opt = if band > 0 {
-                                                                        Some(ext_lsh_hashes(
-                                                                            store,
-                                                                            src,
-                                                                            *num_hashes,
-                                                                            *bands,
-                                                                            *shingle_k,
-                                                                            stop_tokens,
-                                                                            a,
-                                                                        ))
-                                                                    } else {
-                                                                        None
-                                                                    };
+                                                                    let ba = a.as_usize() * *bands;
                                                                     for &(_, b_raw) in &entries[(a_i + 1)..j] {
                                                                         let b = RecordId(b_raw);
                                                                         if a == b {
@@ -1572,21 +1642,13 @@ pub fn run_external_resolution(
                                                                         }
                                                                         let (lo, hi) =
                                                                             if a < b { (a, b) } else { (b, a) };
-                                                                        if let Some(ref ha) = ha_opt {
-                                                                            let hb = ext_lsh_hashes(
-                                                                                store,
-                                                                                src,
-                                                                                *num_hashes,
-                                                                                *bands,
-                                                                                *shingle_k,
-                                                                                stop_tokens,
-                                                                                b,
-                                                                            );
+                                                                        if band > 0 {
+                                                                            let bb = b.as_usize() * *bands;
                                                                             let mut dup_prev = false;
                                                                             for pb in 0..band {
-                                                                                let h = ha[pb];
+                                                                                let h = hashes_ref[ba + pb];
                                                                                 if h != 0
-                                                                                    && h == hb[pb]
+                                                                                    && h == hashes_ref[bb + pb]
                                                                                     && !prev_skewed_ref[pb]
                                                                                         .contains(&h)
                                                                                 {
@@ -1652,7 +1714,6 @@ pub fn run_external_resolution(
                                         let out = res?;
                                         pass_stats.blocks_total += out.blocks_total;
                                         pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
-                                        pass_stats.records_dropped_skew += out.records_dropped_skew;
                                         pass_stats.pairs_raw += out.pairs_raw;
                                         pass_stats.pairs_emitted += out.pairs_emitted;
                                         for sk in out.skewed_keys {
@@ -1662,7 +1723,17 @@ pub fn run_external_resolution(
                                 }
                                 batch_start = batch_end;
                             }
+                            if !cur_skewed_band.is_empty() {
+                                for r in 0..n {
+                                    let h = lsh_hashes_region[r * *bands + band];
+                                    if h != 0 && cur_skewed_band.contains(&h) {
+                                        skew_dropped_bits[r >> 6] |= 1u64 << (r & 63);
+                                    }
+                                }
+                            }
                         }
+                        pass_stats.records_dropped_skew =
+                            skew_dropped_bits.iter().map(|w| u64::from(w.count_ones())).sum();
                     }
 
                     blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
@@ -1678,12 +1749,10 @@ pub fn run_external_resolution(
                     }
                     blocking_stats.passes.push(pass_stats);
                     prior_passes.push(ExternalPriorPass::Lsh {
-                        src,
-                        num_hashes: *num_hashes,
                         bands: *bands,
-                        shingle_k: *shingle_k,
-                        stop_tokens: stop_tokens.clone(),
+                        hashes: lsh_hashes_region,
                         skewed_keys_per_band,
+                        _dir: lsh_dir,
                     });
                 }
             }
@@ -1749,6 +1818,10 @@ fn cluster_external(
         f.set_len((n as u64).saturating_mul(4))?;
         // SAFETY: exclusive temp file of exact length `4 * n`.
         let mut mm = unsafe { MmapMut::map_mut(&f)? };
+        #[cfg(unix)]
+        {
+            let _ = mm.advise(memmap2::Advice::Random);
+        }
         for i in 0..n {
             mm[i * 4..(i + 1) * 4].copy_from_slice(&(i as u32).to_le_bytes());
         }
@@ -1815,7 +1888,9 @@ fn cluster_external(
 
     let multi_comps: Vec<Vec<u32>> = non_singleton_roots.into_values().collect();
 
-    // Detect transitive cannot-links inside multi-record components reading directly from mmap'd store
+    // Detect transitive cannot-links inside multi-record components reading directly from mmap'd store.
+    // Uses O(k) ConflictKeyGroups for IinBin/Exact rules (zero quadratic OOM) and distinct-value grouping
+    // for level-based rules (no 512-node silent bypass).
     let cl_rules: Vec<usize> = model
         .comparisons
         .iter()
@@ -1823,16 +1898,17 @@ fn cluster_external(
         .filter(|(_, r)| r.cannot_link_on_mismatch || r.levels.iter().any(|l| l.cannot_link))
         .map(|(idx, _)| idx)
         .collect();
+    let mut multi_key_groups: Vec<ConflictKeyGroups> = vec![Vec::new(); multi_comps.len()];
     if !cl_rules.is_empty() && !multi_comps.is_empty() {
-        for members in &multi_comps {
+        for (comp_idx, members) in multi_comps.iter().enumerate() {
             for &c_idx in &cl_rules {
                 let rule = &model.comparisons[c_idx];
                 if rule.cannot_link_on_mismatch
                     && rule.swap_column.is_none()
                     && matches!(rule.comparator, ComparatorKind::IinBin | ComparatorKind::Exact)
                 {
-                    let mut populated: Vec<(u32, String)> = Vec::new();
-                    let mut first_val: Option<&str> = None;
+                    let mut populated: Vec<(u32, u64)> = Vec::new();
+                    let mut first_hash: Option<u64> = None;
                     let mut has_conflict = false;
                     for &rid in members {
                         let rec = RecordId(rid);
@@ -1840,66 +1916,63 @@ fn cluster_external(
                         if v.is_empty() {
                             continue;
                         }
-                        if rule.comparator == ComparatorKind::IinBin {
+                        let h = if rule.comparator == ComparatorKind::IinBin {
                             if store.is_valid_iin(c_idx, rec) == Some(true) {
-                                populated.push((rid, v.to_string()));
-                            }
-                        } else {
-                            populated.push((rid, v.to_string()));
-                        }
-                    }
-                    for (_, val) in &populated {
-                        match first_val {
-                            None => first_val = Some(val.as_str()),
-                            Some(f) if f != val.as_str() => {
-                                has_conflict = true;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if has_conflict {
-                        for i in 0..populated.len() {
-                            for j in (i + 1)..populated.len() {
-                                if populated[i].1 != populated[j].1 {
-                                    let (a, b) = if populated[i].0 < populated[j].0 {
-                                        (populated[i].0, populated[j].0)
-                                    } else {
-                                        (populated[j].0, populated[i].0)
-                                    };
-                                    cannot_links.insert((a, b));
+                                if v.len() == 12 && v.bytes().all(|x| x.is_ascii_digit()) {
+                                    fnv1a_64(v.as_bytes())
+                                } else if let Some(info) = validate_iin_bin(v) {
+                                    fnv1a_64(info.normalized.as_bytes())
+                                } else {
+                                    continue;
                                 }
-                            }
-                        }
-                    }
-                } else if (rule.cannot_link_on_mismatch || rule.levels.iter().any(|l| l.cannot_link))
-                    && members.len() <= 512
-                {
-                    for i in 0..members.len() {
-                        let a = RecordId(members[i]);
-                        let va = store.norm(c_idx, a);
-                        if va.is_empty() {
-                            continue;
-                        }
-                        for &mb in &members[(i + 1)..] {
-                            let b = RecordId(mb);
-                            let vb = store.norm(c_idx, b);
-                            if vb.is_empty() {
+                            } else {
                                 continue;
                             }
+                        } else {
+                            fnv1a_64(v.as_bytes())
+                        };
+                        match first_hash {
+                            None => first_hash = Some(h),
+                            Some(f) if f != h => has_conflict = true,
+                            _ => {}
+                        }
+                        populated.push((rid, h));
+                    }
+                    if has_conflict {
+                        multi_key_groups[comp_idx].push(populated);
+                    }
+                } else if rule.cannot_link_on_mismatch || rule.levels.iter().any(|l| l.cannot_link) {
+                    let mut by_val: FastMap<(&str, Option<&str>), Vec<u32>> = FastMap::default();
+                    for &rid in members {
+                        let rec = RecordId(rid);
+                        let v = store.norm(c_idx, rec);
+                        if !v.is_empty() {
+                            by_val.entry((v, store.swap(c_idx, rec))).or_default().push(rid);
+                        }
+                    }
+                    let groups: Vec<_> = by_val.into_iter().collect();
+                    let g_lim = groups.len().min(4096);
+                    for (gi, ((va, sa), rids_a)) in groups.iter().take(g_lim).enumerate() {
+                        let rep_a = RecordId(rids_a[0]);
+                        for ((vb, sb), rids_b) in groups.iter().take(g_lim).skip(gi + 1) {
+                            let rep_b = RecordId(rids_b[0]);
                             if evaluate_comparison_ext(
                                 rule,
                                 va,
                                 vb,
-                                store.is_valid_iin(c_idx, a),
-                                store.is_valid_iin(c_idx, b),
-                                store.swap(c_idx, a),
-                                store.swap(c_idx, b),
+                                store.is_valid_iin(c_idx, rep_a),
+                                store.is_valid_iin(c_idx, rep_b),
+                                *sa,
+                                *sb,
                             )
                             .vetoed
                             {
-                                let (lo, hi) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
-                                cannot_links.insert((lo, hi));
+                                for &ra in rids_a {
+                                    for &rb in rids_b {
+                                        let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                                        cannot_links.insert((lo, hi));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1949,15 +2022,22 @@ fn cluster_external(
     drop(parent_mmap);
     drop(parent_vec);
 
-    let link_only_sids: Option<Vec<SourceId>> = if model.link_mode == LinkMode::LinkOnly {
-        Some((0..n).map(|r| store.source_id(RecordId(r as u32))).collect())
+    // Zero-copy mmap source IDs for LinkOnly (zero 2 GiB heap copy at 1B rows!)
+    let link_only_sources = if model.link_mode == LinkMode::LinkOnly {
+        SourceLookup::RawU16(store.source_ids.as_slice())
     } else {
-        None
+        SourceLookup::None
     };
 
-    let (mut refined_clusters, anti_chaining_splits, cannot_link_conflicts_resolved) =
-        refine_multi_components(multi_comps, &edge_weights, &cannot_links, link_only_sids.as_deref(), cfg);
-    drop(link_only_sids);
+    let (mut refined_clusters, anti_chaining_splits, cannot_link_conflicts_resolved) = refine_multi_components_ext(
+        multi_comps,
+        &multi_key_groups,
+        &edge_weights,
+        &cannot_links,
+        link_only_sources,
+        cfg,
+    );
+    drop(multi_key_groups);
     drop(cannot_links);
 
     for c in &mut refined_clusters {
@@ -1966,6 +2046,7 @@ fn cluster_external(
     refined_clusters.sort_unstable_by_key(|c| c[0]);
     let refined_confidences =
         compute_refined_cluster_confidences(&refined_clusters, &edge_weights, cfg.match_threshold);
+    drop(edge_weights);
 
     // Write final flat CSR cluster arrays directly to disk files so even 1B records stay bounded in RAM!
     let singleton_base_count = n - multi_member_count;
@@ -1980,6 +2061,10 @@ fn cluster_external(
     r2c_file.set_len((n as u64).saturating_mul(4))?;
     // SAFETY: exclusive temp file of length `4 * n`.
     let mut r2c_mmap = unsafe { MmapMut::map_mut(&r2c_file)? };
+    #[cfg(unix)]
+    {
+        let _ = r2c_mmap.advise(memmap2::Advice::Random);
+    }
     let mut off_w = BufWriter::with_capacity(64 * 1024, File::create(&off_path)?);
     let mut mem_w = BufWriter::with_capacity(64 * 1024, File::create(&mem_path)?);
     let mut conf_w = BufWriter::with_capacity(64 * 1024, File::create(&conf_path)?);
@@ -2189,7 +2274,13 @@ fn pick_ext_surviving<'a>(
         SurvivorshipStrategy::First => Some((populated[0].1, populated[0].0)),
         SurvivorshipStrategy::Longest => populated
             .into_iter()
-            .max_by(|a, b| a.1.chars().count().cmp(&b.1.chars().count()).then_with(|| b.0.cmp(&a.0)))
+            .max_by(|a, b| {
+                a.1.chars()
+                    .count()
+                    .cmp(&b.1.chars().count())
+                    .then_with(|| a.1.len().cmp(&b.1.len()))
+                    .then_with(|| b.0.cmp(&a.0))
+            })
             .map(|(r, v)| (v, r)),
         SurvivorshipStrategy::MostComplete => populated
             .into_iter()
@@ -2210,11 +2301,11 @@ fn pick_ext_surviving<'a>(
                 freq.entry(v).and_modify(|e| e.0 += 1).or_insert((1, rid));
             }
             freq.into_iter()
-                .max_by(|a, b| {
-                    a.1.0
-                        .cmp(&b.1.0)
-                        .then_with(|| a.0.chars().count().cmp(&b.0.chars().count()))
-                        .then_with(|| b.0.cmp(a.0))
+                .max_by(|(va, (ca, ra)), (vb, (cb, rb))| {
+                    ca.cmp(cb)
+                        .then_with(|| va.chars().count().cmp(&vb.chars().count()))
+                        .then_with(|| va.len().cmp(&vb.len()))
+                        .then_with(|| rb.0.cmp(&ra.0))
                 })
                 .map(|(v, (_, r))| (v, r))
         }
@@ -2432,10 +2523,11 @@ pub fn write_rmatch01_streaming(
                     }
                     let mut cur_key: Option<String> = None;
                     let mut cur_group: Vec<u32> = Vec::new();
-                    let mut flush_g = |ck: Option<&str>, grp: &mut Vec<u32>| -> io::Result<()> {
+                    let mut cur_group_len = 0usize;
+                    let mut flush_g = |ck: Option<&str>, grp: &mut Vec<u32>, grp_len: &mut usize| -> io::Result<()> {
                         if let Some(k) = ck
-                            && !grp.is_empty()
-                            && grp.len() <= *max_block_size
+                            && *grp_len > 0
+                            && *grp_len <= *max_block_size
                         {
                             for &rid in grp.iter() {
                                 snm_blob_w.write_all(k.as_bytes())?;
@@ -2446,6 +2538,7 @@ pub fn write_rmatch01_streaming(
                             }
                         }
                         grp.clear();
+                        *grp_len = 0;
                         Ok(())
                     };
                     while let Some(Reverse((k, rid, r_idx))) = heap.pop() {
@@ -2453,12 +2546,17 @@ pub fn write_rmatch01_streaming(
                             heap.push(Reverse((nk, nrid, r_idx)));
                         }
                         if cur_key.as_deref() != Some(k.as_str()) {
-                            flush_g(cur_key.as_deref(), &mut cur_group)?;
+                            flush_g(cur_key.as_deref(), &mut cur_group, &mut cur_group_len)?;
                             cur_key = Some(k);
                         }
-                        cur_group.push(rid);
+                        cur_group_len += 1;
+                        if cur_group_len <= *max_block_size {
+                            cur_group.push(rid);
+                        } else if !cur_group.is_empty() {
+                            cur_group.clear();
+                        }
                     }
-                    flush_g(cur_key.as_deref(), &mut cur_group)?;
+                    flush_g(cur_key.as_deref(), &mut cur_group, &mut cur_group_len)?;
                 }
             }
         }

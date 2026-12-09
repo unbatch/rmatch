@@ -51,7 +51,11 @@ th { color:var(--muted); }
 <body>
 <header>
   <h1><span class="dot"></span> rmatchd Explorer</h1>
-  <div id="statsBar" class="meta-pill">Loading index stats…</div>
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+    <div id="statsBar" class="meta-pill">Loading index stats…</div>
+    <input id="apiKeyInput" type="password" placeholder="Bearer API key (optional)" style="width:210px;padding:5px 8px;font-size:12px" autocomplete="off">
+    <button id="btnSaveKey" class="secondary" type="button" style="padding:5px 10px;font-size:12px">Apply Key</button>
+  </div>
 </header>
 <main>
   <section class="panel">
@@ -64,10 +68,13 @@ th { color:var(--muted); }
   "city": "Astana"
 }</textarea>
     <div class="row-inline">
-      <div style="flex:1"><label for="topK">Top K</label><input id="topK" type="number" value="10" min="1" max="100"></div>
+      <div style="flex:1"><label for="topK">Top K</label><input id="topK" type="number" value="10" min="0" max="200"></div>
       <div style="flex:1"><label for="minProb">Min Prob</label><input id="minProb" type="number" value="0.25" step="0.05" min="0" max="1"></div>
       <button id="btnMatch" type="button">Match</button>
     </div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+      <input id="groupByCluster" type="checkbox" style="width:auto;margin:0"> Group hits by resolved cluster
+    </label>
     <p id="matchMeta" class="muted" style="margin-top:10px"></p>
     <hr style="border:none;border-top:1px solid var(--border);margin:16px 0">
     <h2>Quick Cluster / Entity Lookup</h2>
@@ -93,6 +100,24 @@ th { color:var(--muted); }
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let clustersLoaded = false;
 let clustersViewSeq = 0;
+function apiHeaders(extra = {}) {
+  const tok = (sessionStorage.getItem('rmatch_api_key') || '').trim();
+  return tok ? { ...extra, 'Authorization': 'Bearer ' + tok } : { ...extra };
+}
+(function initKeyInput() {
+  const inp = document.getElementById('apiKeyInput');
+  const saved = sessionStorage.getItem('rmatch_api_key') || '';
+  if (saved) inp.value = saved;
+  const apply = () => {
+    const v = inp.value.trim();
+    if (v) sessionStorage.setItem('rmatch_api_key', v);
+    else sessionStorage.removeItem('rmatch_api_key');
+    clustersLoaded = false;
+    loadInitial();
+  };
+  document.getElementById('btnSaveKey').addEventListener('click', apply);
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') apply(); });
+})();
 function switchTab(name, autoLoad = true) {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   ['matches','clusters','model'].forEach(t => document.getElementById('tab-'+t).style.display = t === name ? '' : 'none');
@@ -120,11 +145,14 @@ async function runMatch() {
   const out = document.getElementById('tab-matches');
   try {
     const record = JSON.parse(document.getElementById('queryJson').value);
-    const top_k = Number(document.getElementById('topK').value) || 10;
-    const min_probability = Number(document.getElementById('minProb').value) || 0.0;
+    const rawTopK = Number(document.getElementById('topK').value);
+    const top_k = Number.isFinite(rawTopK) ? rawTopK : 10;
+    const rawMinProb = Number(document.getElementById('minProb').value);
+    const min_probability = Number.isFinite(rawMinProb) ? rawMinProb : 0.0;
+    const group_by_cluster = document.getElementById('groupByCluster').checked;
     const res = await fetch('/v1/match', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ record, top_k, min_probability })
+      method:'POST', headers: apiHeaders({'Content-Type':'application/json'}),
+      body: JSON.stringify({ record, top_k, min_probability, group_by_cluster })
     });
     const text = await res.text();
     let data = null;
@@ -153,7 +181,7 @@ async function loadTopClusters() {
   const cEl = document.getElementById('tab-clusters');
   cEl.innerHTML = '<p class="muted">Loading top clusters…</p>';
   try {
-    const res = await fetch('/v1/clusters?limit=25&min_size=2');
+    const res = await fetch('/v1/clusters?limit=25&min_size=2', { headers: apiHeaders() });
     const text = await res.text();
     if (seq !== clustersViewSeq) return;
     let cl = null;
@@ -179,10 +207,12 @@ async function loadTopClusters() {
 
 async function loadInitial() {
   try {
-    const res = await fetch('/v1/stats');
+    const res = await fetch('/v1/stats', { headers: apiHeaders() });
     const text = await res.text();
     if (!res.ok) {
-      document.getElementById('statsBar').textContent = `Stats error (HTTP ${res.status})`;
+      document.getElementById('statsBar').textContent = res.status === 401
+        ? 'Auth required — enter Bearer API key above'
+        : `Stats error (HTTP ${res.status})`;
       return;
     }
     const st = JSON.parse(text);
@@ -199,7 +229,7 @@ async function safeLookup(url) {
   switchTab('clusters', false);
   const target = document.getElementById('tab-clusters');
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { headers: apiHeaders() });
     const text = await res.text();
     if (seq !== clustersViewSeq) return;
     let rendered = text;

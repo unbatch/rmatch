@@ -26,11 +26,16 @@ type windowsLib struct {
 	openPathProc   *syscall.LazyProc
 	openBytesProc  *syscall.LazyProc
 	closeProc      *syscall.LazyProc
+	warmProc       *syscall.LazyProc
+	warmHybridProc *syscall.LazyProc
 	recordCountP   *syscall.LazyProc
 	clusterCountP  *syscall.LazyProc
 	statsJSONP     *syscall.LazyProc
-	matchJSONP     *syscall.LazyProc
+	matchGroupedP  *syscall.LazyProc
+	matchBatchP    *syscall.LazyProc
+	topClustersP   *syscall.LazyProc
 	explainIDsP    *syscall.LazyProc
+	explainRecsP   *syscall.LazyProc
 	getEntityP     *syscall.LazyProc
 	getClusterP    *syscall.LazyProc
 	normalizeTextP *syscall.LazyProc
@@ -103,11 +108,16 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 		openPathProc:   dll.NewProc("rmatch_index_open"),
 		openBytesProc:  dll.NewProc("rmatch_index_open_bytes"),
 		closeProc:      dll.NewProc("rmatch_index_close"),
+		warmProc:       dll.NewProc("rmatch_index_warm"),
+		warmHybridProc: dll.NewProc("rmatch_index_warm_hybrid"),
 		recordCountP:   dll.NewProc("rmatch_index_record_count"),
 		clusterCountP:  dll.NewProc("rmatch_index_cluster_count"),
 		statsJSONP:     dll.NewProc("rmatch_index_stats_json"),
-		matchJSONP:     dll.NewProc("rmatch_index_match_ppm_json"),
+		matchGroupedP:  dll.NewProc("rmatch_index_match_grouped_bits_json"),
+		matchBatchP:    dll.NewProc("rmatch_index_match_batch_bits_json"),
+		topClustersP:   dll.NewProc("rmatch_index_top_clusters_json"),
 		explainIDsP:    dll.NewProc("rmatch_index_explain_ids_json"),
+		explainRecsP:   dll.NewProc("rmatch_index_explain_records_json"),
 		getEntityP:     dll.NewProc("rmatch_index_get_entity_json"),
 		getClusterP:    dll.NewProc("rmatch_index_get_cluster_json"),
 		normalizeTextP: dll.NewProc("rmatch_normalize_text"),
@@ -120,11 +130,16 @@ func loadLibrary(explicitPath string) (ffiLib, error) {
 		l.openPathProc,
 		l.openBytesProc,
 		l.closeProc,
+		l.warmProc,
+		l.warmHybridProc,
 		l.recordCountP,
 		l.clusterCountP,
 		l.statsJSONP,
-		l.matchJSONP,
+		l.matchGroupedP,
+		l.matchBatchP,
+		l.topClustersP,
 		l.explainIDsP,
+		l.explainRecsP,
 		l.getEntityP,
 		l.getClusterP,
 		l.normalizeTextP,
@@ -216,6 +231,14 @@ func (l *windowsLib) close(handle uintptr) {
 	l.closeProc.Call(handle)
 }
 
+func (l *windowsLib) warm(handle uintptr) {
+	l.warmProc.Call(handle)
+}
+
+func (l *windowsLib) warmHybrid(handle uintptr) {
+	l.warmHybridProc.Call(handle)
+}
+
 func (l *windowsLib) recordCount(handle uintptr) uint32 {
 	r, _, _ := l.recordCountP.Call(handle)
 	return uint32(r)
@@ -233,7 +256,7 @@ func (l *windowsLib) statsJSON(handle uintptr) (string, error) {
 	return l.takeOwnedString(p, "rmatch_index_stats_json failed")
 }
 
-func (l *windowsLib) matchJSON(handle uintptr, queryJSON string, topK uint32, minProb float64) (string, error) {
+func (l *windowsLib) matchGroupedJSON(handle uintptr, queryJSON string, topK uint32, minProb float64, groupByCluster bool) (string, error) {
 	if math.IsNaN(minProb) || math.IsInf(minProb, 0) {
 		return "", errors.New("rmatch: minProb must be finite")
 	}
@@ -243,17 +266,42 @@ func (l *windowsLib) matchJSON(handle uintptr, queryJSON string, topK uint32, mi
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	clamped := minProb
-	if clamped < 0 {
-		clamped = 0
-	} else if clamped > 1 {
-		clamped = 1
+	var grp uintptr
+	if groupByCluster {
+		grp = 1
 	}
-	ppm := uint32(math.Round(clamped * 1_000_000))
-	// Pure-integer ABI (min_prob_ppm in [0..=1_000_000]) is 100% immune to XMM/float register differences across amd64 & arm64.
-	p, _, _ := l.matchJSONP.Call(handle, uintptr(unsafe.Pointer(&cb[0])), uintptr(topK), uintptr(ppm))
+	// Lossless IEEE-754 f64 bits passed in a 64-bit integer register: exact parity with Unix CGo and 100% immune to XMM ABI drift.
+	bits := uintptr(math.Float64bits(minProb))
+	p, _, _ := l.matchGroupedP.Call(handle, uintptr(unsafe.Pointer(&cb[0])), uintptr(topK), bits, grp)
 	runtime.KeepAlive(cb)
-	return l.takeOwnedString(p, "rmatch_index_match_ppm_json failed")
+	return l.takeOwnedString(p, "rmatch_index_match_grouped_bits_json failed")
+}
+
+func (l *windowsLib) matchBatchJSON(handle uintptr, queriesJSON string, topK uint32, minProb float64, groupByCluster bool) (string, error) {
+	if math.IsNaN(minProb) || math.IsInf(minProb, 0) {
+		return "", errors.New("rmatch: minProb must be finite")
+	}
+	cb, err := cStringBytes(queriesJSON)
+	if err != nil {
+		return "", err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var grp uintptr
+	if groupByCluster {
+		grp = 1
+	}
+	bits := uintptr(math.Float64bits(minProb))
+	p, _, _ := l.matchBatchP.Call(handle, uintptr(unsafe.Pointer(&cb[0])), uintptr(topK), bits, grp)
+	runtime.KeepAlive(cb)
+	return l.takeOwnedString(p, "rmatch_index_match_batch_bits_json failed")
+}
+
+func (l *windowsLib) topClustersJSON(handle uintptr, limit, minSize uint32) (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	p, _, _ := l.topClustersP.Call(handle, uintptr(limit), uintptr(minSize))
+	return l.takeOwnedString(p, "rmatch_index_top_clusters_json failed")
 }
 
 func (l *windowsLib) explainIDsJSON(handle uintptr, leftKey, rightKey string) (string, error) {
@@ -271,6 +319,23 @@ func (l *windowsLib) explainIDsJSON(handle uintptr, leftKey, rightKey string) (s
 	runtime.KeepAlive(lb)
 	runtime.KeepAlive(rb)
 	return l.takeOwnedString(p, "rmatch_index_explain_ids_json failed")
+}
+
+func (l *windowsLib) explainRecordsJSON(handle uintptr, recAJSON, recBJSON string) (string, error) {
+	ab, err := cStringBytes(recAJSON)
+	if err != nil {
+		return "", err
+	}
+	bb, err := cStringBytes(recBJSON)
+	if err != nil {
+		return "", err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	p, _, _ := l.explainRecsP.Call(handle, uintptr(unsafe.Pointer(&ab[0])), uintptr(unsafe.Pointer(&bb[0])))
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(bb)
+	return l.takeOwnedString(p, "rmatch_index_explain_records_json failed")
 }
 
 func (l *windowsLib) getEntityJSON(handle uintptr, keyOrID string) (string, error) {

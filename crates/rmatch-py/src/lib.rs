@@ -20,8 +20,8 @@ use rmatch_core::normalize::{NormalizeMode, normalize_value, validate_iin_bin};
 use rmatch_core::pipeline::{RunOptions, run_resolution_with_norm};
 use rmatch_core::rgraph_export::write_rgraph01;
 use rmatch_core::scoring::{
-    EmConfig, NormalizedColumns, explain_record_maps, json_value_to_record_map, parse_record_json_map,
-    train_em_with_norm,
+    EmConfig, NormalizedColumns, explain_record_maps, explain_record_maps_tf, json_value_to_record_map,
+    parse_record_json_map, train_em_with_norm,
 };
 use rmatch_core::storage::{ClusterId, RecordId, RecordTable};
 use rmatch_io::append_record_batch;
@@ -85,7 +85,7 @@ fn ingest_arrow_capsule(
 }
 
 /// Export a Rust `RecordBatch` as a zero-copy Arrow C Data Interface `arrow_array_stream` PyCapsule.
-fn batch_to_arrow_capsule<'py>(py: Python<'py>, batch: RecordBatch) -> PyResult<Bound<'py, PyCapsule>> {
+fn batch_to_arrow_capsule(py: Python<'_>, batch: RecordBatch) -> PyResult<Bound<'_, PyCapsule>> {
     let schema = batch.schema();
     let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
     let stream = FFI_ArrowArrayStream::new(Box::new(reader));
@@ -221,9 +221,9 @@ impl NativeIndex {
     #[pyo3(signature = (data, verify_mode = "structural"))]
     fn open_bytes(py: Python<'_>, data: &[u8], verify_mode: &str) -> PyResult<Self> {
         let mode = parse_verify(verify_mode)?;
-        let owned = data.to_vec();
+        let shared: Arc<[u8]> = Arc::from(data);
         let idx =
-            py.detach(move || RmatchIndex::open_bytes(&owned, mode)).map_err(|e| PyIOError::new_err(e.to_string()))?;
+            py.detach(move || RmatchIndex::open_shared(shared, mode)).map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(Self { inner: Arc::new(idx) })
     }
 
@@ -273,7 +273,7 @@ impl NativeIndex {
         let query =
             parse_record_json_map(query_json).map_err(|e| PyValueError::new_err(format!("invalid query JSON: {e}")))?;
         let idx = Arc::clone(&self.inner);
-        let k = top_k.clamp(1, 10_000);
+        let k = top_k.min(10_000);
         let min_p = min_probability.clamp(0.0, 1.0);
         py.detach(move || {
             let resp = idx.match_record_grouped(&query, k, min_p, group_by_cluster);
@@ -303,7 +303,7 @@ impl NativeIndex {
             queries.push(map);
         }
         let idx = Arc::clone(&self.inner);
-        let k = top_k.clamp(1, 10_000);
+        let k = top_k.min(10_000);
         let min_p = min_probability.clamp(0.0, 1.0);
 
         py.detach(move || {
@@ -363,6 +363,21 @@ impl NativeIndex {
         .map_err(PyValueError::new_err)
     }
 
+    #[allow(clippy::similar_names)]
+    fn explain_records_json(&self, py: Python<'_>, record_a_json: &str, record_b_json: &str) -> PyResult<String> {
+        let left = parse_record_json_map(record_a_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid record_a JSON: {e}")))?;
+        let right = parse_record_json_map(record_b_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid record_b JSON: {e}")))?;
+        let idx = Arc::clone(&self.inner);
+        py.detach(move || {
+            let tf_refs = idx.tf_col_refs();
+            let expl = explain_record_maps_tf(&idx.model, &tf_refs, "record_a", &left, "record_b", &right);
+            serde_json::to_string(&expl).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
     fn get_entity_json(&self, key_or_id: &str) -> PyResult<String> {
         let rid = self
             .inner
@@ -383,7 +398,7 @@ impl NativeIndex {
 
 /// Deduplicate an Arrow C Stream PyCapsule and return `(clusters_capsule, pairs_capsule, golden_capsule, summary_json)`.
 #[pyfunction]
-#[pyo3(signature = (stream_capsule, model_toml = None, run_em = false, memory_budget_mb = 512, emit_rgraph_path = None, out_index_path = None))]
+#[pyo3(signature = (stream_capsule, model_toml = None, run_em = false, memory_budget_mb = 512, emit_rgraph_path = None, out_index_path = None, dataset = None, force_external_spill = false, build_golden = true))]
 fn dedupe_arrow_stream<'py>(
     py: Python<'py>,
     stream_capsule: &Bound<'py, PyCapsule>,
@@ -392,6 +407,9 @@ fn dedupe_arrow_stream<'py>(
     memory_budget_mb: usize,
     emit_rgraph_path: Option<&str>,
     out_index_path: Option<&str>,
+    dataset: Option<&str>,
+    force_external_spill: bool,
+    build_golden: bool,
 ) -> PyResult<ResolutionCapsules<'py>> {
     let parsed_model = match model_toml {
         Some(s) if !s.trim().is_empty() => {
@@ -403,6 +421,7 @@ fn dedupe_arrow_stream<'py>(
     let table = ingest_arrow_capsule(stream_capsule, "arrow", id_col.as_deref())?;
     let rgraph_p = emit_rgraph_path.map(str::to_string);
     let idx_p = out_index_path.map(str::to_string);
+    let dataset_tag = dataset.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("arrow").to_string();
 
     let (cl_batch, pr_batch, gr_batch, summary_json) = py
         .detach(move || -> Result<(RecordBatch, RecordBatch, RecordBatch, String), NativeErr> {
@@ -420,17 +439,23 @@ fn dedupe_arrow_stream<'py>(
                 .map_err(|e| NativeErr::Io(e.to_string()))?
                 .trained_model;
             }
+            let need_golden = build_golden || rgraph_p.is_some();
             let out = run_resolution_with_norm(
                 &table,
                 &model,
                 &norm_cols,
-                &RunOptions { memory_budget_mb, build_golden: true, ..RunOptions::default() },
+                &RunOptions {
+                    memory_budget_mb,
+                    force_external_spill,
+                    build_golden: need_golden,
+                    ..RunOptions::default()
+                },
             )
             .map_err(|e| NativeErr::Io(e.to_string()))?;
 
             if let Some(ref p) = idx_p {
                 let idx = RmatchIndex::build_with_parts(
-                    "arrow",
+                    &dataset_tag,
                     &table,
                     &model,
                     &norm_cols,
@@ -444,7 +469,7 @@ fn dedupe_arrow_stream<'py>(
             if let Some(ref p) = rgraph_p {
                 write_rgraph01(
                     Path::new(p),
-                    "arrow",
+                    &dataset_tag,
                     &table,
                     &model,
                     &out.clusters,
@@ -480,8 +505,7 @@ fn dedupe_arrow_stream<'py>(
 /// Calls `__arrow_c_stream__()` lazily one side at a time so two DuckDB relations sharing a
 /// single connection never hold two concurrent open result streams.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (left_obj, right_obj, model_toml = None, run_em = false, memory_budget_mb = 512, emit_rgraph_path = None, out_index_path = None))]
+#[pyo3(signature = (left_obj, right_obj, model_toml = None, run_em = false, memory_budget_mb = 512, emit_rgraph_path = None, out_index_path = None, dataset = None, force_external_spill = false, build_golden = true))]
 fn link_arrow_streams<'py>(
     py: Python<'py>,
     left_obj: &Bound<'py, PyAny>,
@@ -491,6 +515,9 @@ fn link_arrow_streams<'py>(
     memory_budget_mb: usize,
     emit_rgraph_path: Option<&str>,
     out_index_path: Option<&str>,
+    dataset: Option<&str>,
+    force_external_spill: bool,
+    build_golden: bool,
 ) -> PyResult<ResolutionCapsules<'py>> {
     let parsed_model = match model_toml {
         Some(s) if !s.trim().is_empty() => {
@@ -513,6 +540,7 @@ fn link_arrow_streams<'py>(
     table.append_table(&right, "right");
     let rgraph_p = emit_rgraph_path.map(str::to_string);
     let idx_p = out_index_path.map(str::to_string);
+    let dataset_tag = dataset.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("linked").to_string();
 
     let (cl_batch, pr_batch, gr_batch, summary_json) = py
         .detach(move || -> Result<(RecordBatch, RecordBatch, RecordBatch, String), NativeErr> {
@@ -530,16 +558,22 @@ fn link_arrow_streams<'py>(
                 .map_err(|e| NativeErr::Io(e.to_string()))?
                 .trained_model;
             }
+            let need_golden = build_golden || rgraph_p.is_some();
             let out = run_resolution_with_norm(
                 &table,
                 &model,
                 &norm_cols,
-                &RunOptions { memory_budget_mb, build_golden: true, ..RunOptions::default() },
+                &RunOptions {
+                    memory_budget_mb,
+                    force_external_spill,
+                    build_golden: need_golden,
+                    ..RunOptions::default()
+                },
             )
             .map_err(|e| NativeErr::Io(e.to_string()))?;
             if let Some(ref p) = idx_p {
                 let idx = RmatchIndex::build_with_parts(
-                    "linked",
+                    &dataset_tag,
                     &table,
                     &model,
                     &norm_cols,
@@ -553,7 +587,7 @@ fn link_arrow_streams<'py>(
             if let Some(ref p) = rgraph_p {
                 write_rgraph01(
                     Path::new(p),
-                    "linked",
+                    &dataset_tag,
                     &table,
                     &model,
                     &out.clusters,
@@ -616,7 +650,8 @@ fn train_arrow_stream<'py>(
     let table = ingest_arrow_capsule(stream_capsule, "train", id_col.as_deref())?;
 
     py.detach(move || -> Result<String, NativeErr> {
-        let model = parsed_model.unwrap_or_else(|| ModelSpec::auto_from_columns(table.column_names()));
+        let mut model = parsed_model.unwrap_or_else(|| ModelSpec::auto_from_columns(table.column_names()));
+        model.link_mode = LinkMode::Dedupe;
         model.validate().map_err(|e| NativeErr::Value(e.to_string()))?;
 
         let mut labeled_pairs = Vec::new();
@@ -626,12 +661,25 @@ fn train_arrow_stream<'py>(
                 let rid = RecordId(r as u32);
                 key_to_id.insert(table.record_key(rid), rid);
             }
+            let resolve = |s: &str| -> Option<RecordId> {
+                let t = s.trim();
+                if let Some(&rid) = key_to_id.get(t) {
+                    return Some(rid);
+                }
+                t.parse::<u32>().ok().filter(|&id| (id as usize) < table.len()).map(RecordId)
+            };
             for (lk, rk, is_match) in &parsed_labels {
-                if let (Some(&l), Some(&r)) = (key_to_id.get(lk.as_str()), key_to_id.get(rk.as_str()))
+                if let (Some(l), Some(r)) = (resolve(lk), resolve(rk))
                     && l != r
                 {
                     labeled_pairs.push((l, r, *is_match));
                 }
+            }
+            if labeled_pairs.is_empty() {
+                return Err(NativeErr::Value(format!(
+                    "none of the {} labeled_pairs matched any record IDs in the training table",
+                    parsed_labels.len()
+                )));
             }
         }
 
@@ -662,6 +710,7 @@ fn train_arrow_stream<'py>(
 
 /// Explain a pairwise match decision between two JSON record objects with full Fellegi-Sunter Waterfall breakdown.
 #[pyfunction]
+#[allow(clippy::similar_names)]
 #[pyo3(signature = (record_a_json, record_b_json, model_toml = None))]
 fn explain_records_json(record_a_json: &str, record_b_json: &str, model_toml: Option<&str>) -> PyResult<String> {
     let left = parse_record_json_map(record_a_json)
@@ -747,6 +796,7 @@ fn validate_iin_bin_json(input: &str) -> String {
 }
 
 #[pymodule]
+#[allow(clippy::used_underscore_items)]
 fn _rmatch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NativeIndex>()?;

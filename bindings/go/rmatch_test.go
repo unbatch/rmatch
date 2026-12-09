@@ -137,4 +137,36 @@ func TestOpenAndMatchIndex(t *testing.T) {
 	if _, err := NormalizeText("kz_ru_lat", "bad\x00nul"); err == nil {
 		t.Fatalf("expected error for interior NUL byte")
 	}
+
+	// Verify Tier B Go parity: WarmHybrid, MatchGrouped, topK=0, MatchBatch, TopClusters, ExplainRecords
+	if err := memIdx.WarmHybrid(); err != nil {
+		t.Fatalf("WarmHybrid failed: %v", err)
+	}
+	rZero, err := memIdx.MatchGrouped(q, 0, 0.0, true)
+	if err != nil || len(rZero.Hits) != 0 {
+		t.Fatalf("MatchGrouped(topK=0) failed: hits=%d err=%v", len(rZero.Hits), err)
+	}
+	rGrouped, err := memIdx.MatchGrouped(q, 10, 0.5, true)
+	if err != nil || len(rGrouped.Hits) == 0 {
+		t.Fatalf("MatchGrouped failed: err=%v", err)
+	}
+	seenCids := map[uint32]bool{}
+	for _, h := range rGrouped.Hits {
+		if seenCids[h.ClusterID] {
+			t.Fatalf("MatchGrouped returned duplicate cluster_id %d", h.ClusterID)
+		}
+		seenCids[h.ClusterID] = true
+	}
+	batchRes, err := memIdx.MatchBatch([]map[string]string{q, nil}, 5, 0.5, true)
+	if err != nil || len(batchRes) != 2 || len(batchRes[0].Hits) == 0 || len(batchRes[1].Hits) != 0 {
+		t.Fatalf("MatchBatch failed: res=%+v err=%v", batchRes, err)
+	}
+	topCl, err := memIdx.TopClusters(5, 1)
+	if err != nil || len(topCl) == 0 {
+		t.Fatalf("TopClusters failed: err=%v", err)
+	}
+	explRecs, err := memIdx.ExplainRecords(q, q)
+	if err != nil || explRecs.Decision != "match" {
+		t.Fatalf("ExplainRecords failed: expl=%+v err=%v", explRecs, err)
+	}
 }

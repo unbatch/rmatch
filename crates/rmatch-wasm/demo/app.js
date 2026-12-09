@@ -1,8 +1,9 @@
-import init, { dedupe_csv_json } from './pkg/rmatch_wasm.js';
+import init, { dedupe_csv_json, preset_model_toml } from './pkg/rmatch_wasm.js';
 
 const statusEl = document.getElementById('status');
 const csvEl = document.getElementById('csvInput');
 const fileEl = document.getElementById('fileInput');
+const presetEl = document.getElementById('presetSelect');
 const btnRun = document.getElementById('btnRun');
 const btnDownload = document.getElementById('btnDownload');
 const resultsEl = document.getElementById('results');
@@ -22,7 +23,9 @@ function renderWaterfall(wf) {
   };
   let rows = `<div class="wf-row"><span class="mono muted">prior (λ)</span><span class="muted">base prior odds</span><div class="bar-track"><div class="bar-mid"></div>${mkBar(wf.prior_log2_odds)}</div><span class="mono" style="text-align:right">${wf.prior_log2_odds.toFixed(2)}</span></div>`;
   for (const st of wf.steps || []) {
-    rows += `<div class="wf-row"><span class="mono">${esc(st.comparison)}</span><span><code>${esc(st.left_value)}</code> vs <code>${esc(st.right_value)}</code> · <span class="muted">${esc(st.level_label)}</span></span><div class="bar-track"><div class="bar-mid"></div>${mkBar(st.bayes_factor_log2)}</div><span class="mono" style="text-align:right">${st.bayes_factor_log2 >= 0 ? '+' : ''}${st.bayes_factor_log2.toFixed(2)}</span></div>`;
+    const tfTag = Math.abs(st.tf_adjustment_log2 || 0) > 1e-6 ? ` · <span class="mono" style="color:var(--accent)">TF ${st.tf_adjustment_log2 >= 0 ? '+' : ''}${st.tf_adjustment_log2.toFixed(2)}</span>` : '';
+    const vetoTag = st.vetoed ? ' <strong style="color:var(--red)">[VETO]</strong>' : '';
+    rows += `<div class="wf-row"><span class="mono">${esc(st.comparison)}</span><span><code>${esc(st.left_value)}</code> vs <code>${esc(st.right_value)}</code> · <span class="muted">${esc(st.level_label)}</span>${tfTag}${vetoTag}</span><div class="bar-track"><div class="bar-mid"></div>${mkBar(st.bayes_factor_log2)}</div><span class="mono" style="text-align:right">${st.bayes_factor_log2 >= 0 ? '+' : ''}${st.bayes_factor_log2.toFixed(2)}</span></div>`;
   }
   const vetoNote = wf.veto_reason ? `<div class="muted" style="margin-bottom:6px">Veto: <code style="color:var(--red)">${esc(wf.veto_reason)}</code></div>` : '';
   return `<div class="wf-card"><div class="wf-head"><div><strong class="mono">${esc(wf.left_id)}</strong> ↔ <strong class="mono">${esc(wf.right_id)}</strong></div><div class="mono">${esc(wf.decision)} · p=${wf.match_probability.toFixed(4)} (${wf.match_weight.toFixed(2)} bits)</div></div>${vetoNote}${rows}</div>`;
@@ -70,7 +73,9 @@ btnRun.addEventListener('click', () => {
   const t0 = performance.now();
   try {
     const runEm = document.getElementById('chkEm').checked;
-    const raw = dedupe_csv_json(csvEl.value, '', runEm);
+    const presetName = presetEl?.value || '';
+    const modelToml = presetName ? preset_model_toml(presetName) : '';
+    const raw = dedupe_csv_json(csvEl.value, modelToml, runEm);
     const data = JSON.parse(raw);
     const ms = (performance.now() - t0).toFixed(2);
     statusEl.textContent = `Resolved ${data.summary.record_count} records into ${data.summary.cluster_count} entities in ${ms} ms (0 network requests).`;

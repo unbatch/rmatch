@@ -212,6 +212,37 @@ pub fn cluster_records(
 ///
 /// When `link_only_source_ids` is `Some(sids)`, absent intra-source pairs (`sids[u] == sids[v]`) are treated
 /// as neutral (`0.0` weight) rather than repelling (`-missing_edge_penalty`) because `LinkOnly` blocking
+/// Zero-copy source lookup supporting both in-memory `&[SourceId]` and mmap'd `&[u16]`.
+#[derive(Clone, Copy)]
+pub(crate) enum SourceLookup<'a> {
+    None,
+    SourceIds(&'a [SourceId]),
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+    RawU16(&'a [u16]),
+}
+
+impl SourceLookup<'_> {
+    #[inline]
+    fn get(self, idx: usize) -> Option<u16> {
+        match self {
+            Self::None => None,
+            Self::SourceIds(s) => s.get(idx).map(|x| x.0),
+            #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+            Self::RawU16(s) => s.get(idx).copied(),
+        }
+    }
+
+    #[inline]
+    fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// O(k) conflict key constraints for `IinBin` / `Exact` `cannot_link_on_mismatch` rules inside a WCC:
+/// each inner `Vec<(u32, u64)>` maps `record_id -> canonical_value_hash` for one rule that has >= 2
+/// distinct keys in that component. Two records with different hashes in the same rule cannot share a cluster.
+pub(crate) type ConflictKeyGroups = Vec<Vec<(u32, u64)>>;
+
 /// never evaluates intra-source pairs.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -257,14 +288,42 @@ pub fn cluster_records_with_sources(
     let roots = afforest_wcc(n, &match_edges);
     drop(match_edges);
 
+    let sources = match link_only_source_ids {
+        Some(s) => SourceLookup::SourceIds(s),
+        None => SourceLookup::None,
+    };
+    cluster_records_from_wcc(n, &roots, scored_pairs, &cannot_links, &FastMap::default(), sources, cfg)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cluster_records_from_wcc(
+    n: usize,
+    roots: &[u32],
+    scored_pairs: &[ScoredPair],
+    cannot_links: &FastSet<(u32, u32)>,
+    comp_key_groups: &FastMap<u32, ConflictKeyGroups>,
+    link_only_sources: SourceLookup<'_>,
+    cfg: &ClusterConfig,
+) -> ClusterResult {
+    if n == 0 {
+        return ClusterResult {
+            record_to_cluster: Vec::new(),
+            cluster_off: vec![0],
+            cluster_members: Vec::new(),
+            cluster_confidence: Vec::new(),
+            summary: ClusterSummary::default(),
+        };
+    }
+
     let mut root_sizes = vec![0u32; n];
-    for &r in &roots {
+    for &r in roots {
         root_sizes[r as usize] += 1;
     }
 
     // Group ONLY multi-record components (size >= 2); singletons allocate zero Vecs.
     let mut root_to_multi_idx = vec![u32::MAX; n];
     let mut multi_comps: Vec<Vec<u32>> = Vec::new();
+    let mut multi_key_groups: Vec<ConflictKeyGroups> = Vec::new();
     for (rec, &root) in roots.iter().enumerate() {
         let sz = root_sizes[root as usize];
         if sz < 2 {
@@ -274,6 +333,7 @@ pub fn cluster_records_with_sources(
         if *slot == u32::MAX {
             *slot = multi_comps.len() as u32;
             multi_comps.push(Vec::with_capacity(sz as usize));
+            multi_key_groups.push(comp_key_groups.get(&root).cloned().unwrap_or_default());
         }
         multi_comps[*slot as usize].push(rec as u32);
     }
@@ -298,8 +358,14 @@ pub fn cluster_records_with_sources(
     }
 
     // Step 2: Local Anti-Chaining Correlation Clustering on multi-record components (parallelized on native targets)
-    let (mut refined_clusters, anti_chaining_splits, cannot_link_conflicts_resolved) =
-        refine_multi_components(multi_comps, &edge_weights, &cannot_links, link_only_source_ids, cfg);
+    let (mut refined_clusters, anti_chaining_splits, cannot_link_conflicts_resolved) = refine_multi_components_ext(
+        multi_comps,
+        &multi_key_groups,
+        &edge_weights,
+        cannot_links,
+        link_only_sources,
+        cfg,
+    );
 
     for c in &mut refined_clusters {
         c.sort_unstable();
@@ -315,7 +381,7 @@ pub fn cluster_records_with_sources(
     let mut record_to_cluster = vec![ClusterId(0); n];
     let mut cluster_off = Vec::with_capacity(c_count + 1);
     let mut cluster_members = Vec::with_capacity(n);
-    let mut cluster_confidence = Vec::with_capacity(c_count);
+    let mut cluster_confidence = vec![1.0f32; c_count];
     let mut singletons = 0usize;
     let mut max_cluster_size = 0usize;
 
@@ -335,7 +401,6 @@ pub fn cluster_records_with_sources(
             (Some(sr), None) => {
                 max_cluster_size = max_cluster_size.max(1);
                 singletons += 1;
-                cluster_confidence.push(1.0);
                 record_to_cluster[sr as usize] = ClusterId(cid);
                 cluster_members.push(RecordId(sr));
                 cluster_off.push(cluster_members.len() as u32);
@@ -345,7 +410,6 @@ pub fn cluster_records_with_sources(
             (Some(sr), Some(mr)) if sr < mr => {
                 max_cluster_size = max_cluster_size.max(1);
                 singletons += 1;
-                cluster_confidence.push(1.0);
                 record_to_cluster[sr as usize] = ClusterId(cid);
                 cluster_members.push(RecordId(sr));
                 cluster_off.push(cluster_members.len() as u32);
@@ -358,7 +422,7 @@ pub fn cluster_records_with_sources(
                 if members.len() == 1 {
                     singletons += 1;
                 }
-                cluster_confidence.push(refined_confidences[m_idx]);
+                cluster_confidence[cid as usize] = refined_confidences[m_idx];
                 for &r in members {
                     record_to_cluster[r as usize] = ClusterId(cid);
                     cluster_members.push(RecordId(r));
@@ -432,143 +496,137 @@ pub(crate) fn compute_refined_cluster_confidences(
     confs
 }
 
-/// CSR adjacency index built once in `O(|E|)` for large components (`k > 256`) so sparse refinement stays linear.
-struct SparseEdgeAdj {
-    by_node: FastMap<u32, Vec<(u32, f32)>>,
-}
-
-impl SparseEdgeAdj {
-    fn build_for_large(multi_comps: &[Vec<u32>], edge_weights: &FastMap<(u32, u32), f32>) -> Option<Self> {
-        let mut large_nodes: FastSet<u32> = FastSet::default();
-        for comp in multi_comps {
-            if comp.len() > 256 {
-                large_nodes.extend(comp.iter().copied());
-            }
-        }
-        if large_nodes.is_empty() {
-            return None;
-        }
-        let mut by_node: FastMap<u32, Vec<(u32, f32)>> =
-            FastMap::with_capacity_and_hasher(large_nodes.len(), std::hash::BuildHasherDefault::default());
-        for (&(u, v), &w) in edge_weights {
-            if large_nodes.contains(&u) && large_nodes.contains(&v) {
-                by_node.entry(u).or_default().push((v, w));
-                by_node.entry(v).or_default().push((u, w));
-            }
-        }
-        Some(Self { by_node })
-    }
-}
-
-/// Adjacency index over `cannot_links` built once in `O(|CL|)` to avoid `O(k^2)` per-component scans.
-struct CannotLinkAdj {
-    by_node: FastMap<u32, Vec<u32>>,
-}
-
-impl CannotLinkAdj {
-    fn build(cannot_links: &FastSet<(u32, u32)>) -> Option<Self> {
-        if cannot_links.is_empty() {
-            return None;
-        }
-        let mut by_node: FastMap<u32, Vec<u32>> = FastMap::with_capacity_and_hasher(
-            cannot_links.len().saturating_mul(2),
-            std::hash::BuildHasherDefault::default(),
-        );
-        for &(a, b) in cannot_links {
-            by_node.entry(a).or_default().push(b);
-            by_node.entry(b).or_default().push(a);
-        }
-        Some(Self { by_node })
-    }
-
-    fn collect_local(&self, comp: &[u32]) -> Vec<(usize, usize)> {
-        let has_any = comp.iter().any(|u| self.by_node.contains_key(u));
-        if !has_any {
-            return Vec::new();
-        }
-        let mut local_idx: FastMap<u32, usize> =
-            FastMap::with_capacity_and_hasher(comp.len(), std::hash::BuildHasherDefault::default());
-        for (i, &u) in comp.iter().enumerate() {
-            local_idx.insert(u, i);
-        }
-        let mut out = Vec::new();
-        for (i, &u) in comp.iter().enumerate() {
-            if let Some(nbrs) = self.by_node.get(&u) {
-                for &v in nbrs {
-                    if let Some(&j) = local_idx.get(&v)
-                        && i < j
-                    {
-                        out.push((i, j));
-                    }
-                }
-            }
-        }
-        out
-    }
+struct CompInput {
+    nodes: Vec<u32>,
+    edges: Vec<(usize, usize, f32)>,
+    local_cl: Vec<(usize, usize)>,
+    key_groups: Vec<Vec<(usize, u64)>>,
 }
 
 fn refine_one_component(
-    comp: Vec<u32>,
-    edge_weights: &FastMap<(u32, u32), f32>,
-    sparse_adj: Option<&SparseEdgeAdj>,
-    cl_adj: Option<&CannotLinkAdj>,
-    link_only_source_ids: Option<&[SourceId]>,
+    input: CompInput,
+    link_only_sources: SourceLookup<'_>,
     cfg: &ClusterConfig,
     out_clusters: &mut Vec<Vec<u32>>,
     splits: &mut usize,
     cl_resolved: &mut usize,
 ) {
-    let local_cl = cl_adj.map_or_else(Vec::new, |adj| adj.collect_local(&comp));
+    let comp = input.nodes;
+    let has_cl = !input.local_cl.is_empty() || !input.key_groups.is_empty();
     if comp.len() == 2 {
-        if local_cl.is_empty() {
-            out_clusters.push(comp);
-        } else {
-            *cl_resolved += 1;
+        if has_cl {
+            *cl_resolved += input.local_cl.len().max(1);
             *splits += 1;
             out_clusters.push(vec![comp[0]]);
             out_clusters.push(vec![comp[1]]);
+        } else {
+            out_clusters.push(comp);
         }
         return;
     }
-    if !cfg.anti_chaining && local_cl.is_empty() {
+    if !cfg.anti_chaining && !has_cl {
         out_clusters.push(comp);
         return;
     }
-    let subclusters =
-        refine_component_correlation(&comp, edge_weights, sparse_adj, &local_cl, link_only_source_ids, cfg);
+    // When anti_chaining == false but hard cannot-link conflicts exist, resolve ONLY the
+    // cannot-link constraints without imposing cut_threshold/missing_edge_penalty/bridge-splitting
+    // on unrelated chains.
+    let eff_cfg = if cfg.anti_chaining {
+        *cfg
+    } else {
+        ClusterConfig {
+            match_threshold: cfg.match_threshold,
+            anti_chaining: false,
+            cut_threshold: 0.0,
+            missing_edge_penalty: 0.0,
+        }
+    };
+    let subclusters = refine_component_correlation(
+        &comp,
+        &input.edges,
+        &input.local_cl,
+        &input.key_groups,
+        link_only_sources,
+        &eff_cfg,
+    );
     if subclusters.len() > 1 {
         *splits += 1;
-        *cl_resolved += local_cl.len();
+        *cl_resolved += input.local_cl.len().max(usize::from(!input.key_groups.is_empty()));
     }
     out_clusters.extend(subclusters);
 }
 
-pub(crate) fn refine_multi_components(
+#[allow(clippy::too_many_lines)]
+pub(crate) fn refine_multi_components_ext(
     multi_comps: Vec<Vec<u32>>,
+    multi_key_groups: &[ConflictKeyGroups],
     edge_weights: &FastMap<(u32, u32), f32>,
     cannot_links: &FastSet<(u32, u32)>,
-    link_only_source_ids: Option<&[SourceId]>,
+    link_only_sources: SourceLookup<'_>,
     cfg: &ClusterConfig,
 ) -> (Vec<Vec<u32>>, usize, usize) {
-    let cl_adj = CannotLinkAdj::build(cannot_links);
-    let sparse_adj = SparseEdgeAdj::build_for_large(&multi_comps, edge_weights);
+    if multi_comps.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    // Build O(|E| + |CL|) per-component local edge and cannot-link buckets once, eliminating O(k^2)
+    // hash lookups inside every component.
+    let mut rec_to_comp_local: FastMap<u32, (usize, usize)> = FastMap::default();
+    let mut inputs: Vec<CompInput> = Vec::with_capacity(multi_comps.len());
+    for (ci, comp) in multi_comps.into_iter().enumerate() {
+        for (li, &rid) in comp.iter().enumerate() {
+            rec_to_comp_local.insert(rid, (ci, li));
+        }
+        let mut local_kgs: Vec<Vec<(usize, u64)>> = Vec::new();
+        if let Some(kgs) = multi_key_groups.get(ci) {
+            for kg in kgs {
+                let mut mapped = Vec::with_capacity(kg.len());
+                for &(rid, kh) in kg {
+                    if let Some(&(c2, li)) = rec_to_comp_local.get(&rid)
+                        && c2 == ci
+                    {
+                        mapped.push((li, kh));
+                    }
+                }
+                if mapped.len() >= 2 {
+                    local_kgs.push(mapped);
+                }
+            }
+        }
+        inputs.push(CompInput { nodes: comp, edges: Vec::new(), local_cl: Vec::new(), key_groups: local_kgs });
+    }
+    for (&(a, b), &w) in edge_weights {
+        if let (Some(&(ca, la)), Some(&(cb, lb))) = (rec_to_comp_local.get(&a), rec_to_comp_local.get(&b))
+            && ca == cb
+            && la != lb
+        {
+            inputs[ca].edges.push((la, lb, w));
+        }
+    }
+    for &(a, b) in cannot_links {
+        if let (Some(&(ca, la)), Some(&(cb, lb))) = (rec_to_comp_local.get(&a), rec_to_comp_local.get(&b))
+            && ca == cb
+            && la != lb
+        {
+            inputs[ca].local_cl.push((la, lb));
+        }
+    }
+    drop(rec_to_comp_local);
 
     #[cfg(not(target_family = "wasm"))]
-    if multi_comps.len() >= 1_024 {
+    if inputs.len() >= 1_024 {
         let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(16);
         if threads > 1 {
-            let chunk = multi_comps.len().div_ceil(threads).max(1);
-            let mut owned_chunks: Vec<Vec<Vec<u32>>> = Vec::with_capacity(threads);
-            let mut it = multi_comps.into_iter();
+            let chunk = inputs.len().div_ceil(threads).max(1);
+            let mut owned_chunks: Vec<Vec<CompInput>> = Vec::with_capacity(threads);
+            let mut it = inputs.into_iter();
             loop {
-                let c: Vec<Vec<u32>> = it.by_ref().take(chunk).collect();
+                let c: Vec<CompInput> = it.by_ref().take(chunk).collect();
                 if c.is_empty() {
                     break;
                 }
                 owned_chunks.push(c);
             }
-            let sparse_ref = sparse_adj.as_ref();
-            let cl_adj_ref = cl_adj.as_ref();
             let partials: Vec<(Vec<Vec<u32>>, usize, usize)> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(owned_chunks.len());
                 for batch in owned_chunks {
@@ -577,17 +635,7 @@ pub(crate) fn refine_multi_components(
                         let mut splits = 0usize;
                         let mut conflicts = 0usize;
                         for comp in batch {
-                            refine_one_component(
-                                comp,
-                                edge_weights,
-                                sparse_ref,
-                                cl_adj_ref,
-                                link_only_source_ids,
-                                cfg,
-                                &mut out,
-                                &mut splits,
-                                &mut conflicts,
-                            );
+                            refine_one_component(comp, link_only_sources, cfg, &mut out, &mut splits, &mut conflicts);
                         }
                         (out, splits, conflicts)
                     }));
@@ -607,21 +655,11 @@ pub(crate) fn refine_multi_components(
         }
     }
 
-    let mut out = Vec::with_capacity(multi_comps.len());
+    let mut out = Vec::with_capacity(inputs.len());
     let mut splits = 0usize;
     let mut cl_resolved = 0usize;
-    for comp in multi_comps {
-        refine_one_component(
-            comp,
-            edge_weights,
-            sparse_adj.as_ref(),
-            cl_adj.as_ref(),
-            link_only_source_ids,
-            cfg,
-            &mut out,
-            &mut splits,
-            &mut cl_resolved,
-        );
+    for comp in inputs {
+        refine_one_component(comp, link_only_sources, cfg, &mut out, &mut splits, &mut cl_resolved);
     }
     (out, splits, cl_resolved)
 }
@@ -635,17 +673,17 @@ pub(crate) fn refine_multi_components(
 /// - absent edge `(u, v)` => `-missing_edge_penalty`.
 fn refine_component_correlation(
     comp: &[u32],
-    edge_weights: &FastMap<(u32, u32), f32>,
-    sparse_adj: Option<&SparseEdgeAdj>,
+    edges: &[(usize, usize, f32)],
     local_cl: &[(usize, usize)],
-    link_only_source_ids: Option<&[SourceId]>,
+    key_groups: &[Vec<(usize, u64)>],
+    link_only_sources: SourceLookup<'_>,
     cfg: &ClusterConfig,
 ) -> Vec<Vec<u32>> {
     let k = comp.len();
 
-    // Fast path for huge components (> 256 nodes): O(|V| + |E|) greedy correlation clustering using sparse CSR adjacency
+    // Fast path for huge components (> 256 nodes): O(k + |E|) sparse correlation clustering
     if k > 256 {
-        return refine_large_component_sparse(comp, sparse_adj, local_cl, link_only_source_ids, cfg);
+        return refine_large_component_sparse(comp, edges, local_cl, key_groups, link_only_sources, cfg);
     }
 
     // Build dense k x k signed weight matrix and hard cannot-link bitmap
@@ -653,26 +691,40 @@ fn refine_component_correlation(
     let mut forbidden = vec![false; k * k];
     for i in 0..k {
         weights[i * k + i] = 0.0;
-        let si = link_only_source_ids.and_then(|s| s.get(comp[i] as usize).copied());
-        for j in (i + 1)..k {
-            let key = (comp[i], comp[j]);
-            if let Some(&prob) = edge_weights.get(&key) {
-                let sw = f64::from(prob) - cfg.cut_threshold;
-                weights[i * k + j] = sw;
-                weights[j * k + i] = sw;
-            } else if let Some(s_i) = si
-                && link_only_source_ids.and_then(|s| s.get(comp[j] as usize).copied()) == Some(s_i)
-            {
-                weights[i * k + j] = 0.0;
-                weights[j * k + i] = 0.0;
+        if link_only_sources.is_some()
+            && let Some(s_i) = link_only_sources.get(comp[i] as usize)
+        {
+            for j in (i + 1)..k {
+                if link_only_sources.get(comp[j] as usize) == Some(s_i) {
+                    weights[i * k + j] = 0.0;
+                    weights[j * k + i] = 0.0;
+                }
             }
         }
+    }
+    for &(i, j, prob) in edges {
+        let sw = f64::from(prob) - cfg.cut_threshold;
+        weights[i * k + j] = sw;
+        weights[j * k + i] = sw;
     }
     for &(i, j) in local_cl {
         forbidden[i * k + j] = true;
         forbidden[j * k + i] = true;
         weights[i * k + j] = f64::NEG_INFINITY;
         weights[j * k + i] = f64::NEG_INFINITY;
+    }
+    for kg in key_groups {
+        for a in 0..kg.len() {
+            let (ia, ha) = kg[a];
+            for &(ib, hb) in &kg[(a + 1)..] {
+                if ha != hb {
+                    forbidden[ia * k + ib] = true;
+                    forbidden[ib * k + ia] = true;
+                    weights[ia * k + ib] = f64::NEG_INFINITY;
+                    weights[ib * k + ia] = f64::NEG_INFINITY;
+                }
+            }
+        }
     }
 
     // Order nodes by descending positive incident weight (anchors cliques first!)
@@ -815,30 +867,32 @@ fn refine_component_correlation(
         // Phase 4: Escape single-node-move local optima (e.g., two dense cliques joined by 1+ weak bridges)
         // via positive-subgraph connectivity checks and multi-seed 2-way negative-cut bisection.
         let mut any_split = false;
-        loop {
-            let mut did_split = false;
-            for c_idx in 0..clusters.len() {
-                if clusters[c_idx].len() < 2 {
-                    continue;
+        if cfg.anti_chaining {
+            loop {
+                let mut did_split = false;
+                for c_idx in 0..clusters.len() {
+                    if clusters[c_idx].len() < 2 {
+                        continue;
+                    }
+                    if let Some((part0, part1)) = find_best_cluster_split(&clusters[c_idx], k, &weights) {
+                        let new_cid = clusters.len();
+                        for &node in &part0 {
+                            assign[node] = c_idx;
+                        }
+                        for &node in &part1 {
+                            assign[node] = new_cid;
+                        }
+                        clusters[c_idx] = part0;
+                        clusters.push(part1);
+                        did_split = true;
+                        any_split = true;
+                        round_changed = true;
+                        break;
+                    }
                 }
-                if let Some((part0, part1)) = find_best_cluster_split(&clusters[c_idx], k, &weights) {
-                    let new_cid = clusters.len();
-                    for &node in &part0 {
-                        assign[node] = c_idx;
-                    }
-                    for &node in &part1 {
-                        assign[node] = new_cid;
-                    }
-                    clusters[c_idx] = part0;
-                    clusters.push(part1);
-                    did_split = true;
-                    any_split = true;
-                    round_changed = true;
+                if !did_split {
                     break;
                 }
-            }
-            if !did_split {
-                break;
             }
         }
 
@@ -1055,146 +1109,272 @@ fn find_best_cluster_split(members: &[usize], k: usize, weights: &[f64]) -> Opti
     Some((part0, part1))
 }
 
+#[allow(clippy::too_many_lines)]
 fn refine_large_component_sparse(
     comp: &[u32],
-    sparse_adj: Option<&SparseEdgeAdj>,
+    edges: &[(usize, usize, f32)],
     local_cl: &[(usize, usize)],
-    link_only_source_ids: Option<&[SourceId]>,
+    key_groups: &[Vec<(usize, u64)>],
+    link_only_sources: SourceLookup<'_>,
     cfg: &ClusterConfig,
 ) -> Vec<Vec<u32>> {
-    const UNASSIGNED: u32 = u32::MAX;
     let k = comp.len();
-    let mut node_to_local: FastMap<u32, usize> =
-        FastMap::with_capacity_and_hasher(k, std::hash::BuildHasherDefault::default());
-    for (i, &u) in comp.iter().enumerate() {
-        node_to_local.insert(u, i);
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k];
+    for &(u, v, prob) in edges {
+        let w = f64::from(prob) - cfg.cut_threshold;
+        adj[u].push((v, w));
+        adj[v].push((u, w));
     }
 
-    // Build flat local CSR adjacency list from `sparse_adj` in O(|V| + |E_comp|)
-    let mut csr_off = Vec::with_capacity(k + 1);
-    let mut csr_nbrs: Vec<(usize, f32)> = Vec::new();
-    csr_off.push(0);
-    if let Some(adj) = sparse_adj {
-        for &u in comp {
-            if let Some(nbrs) = adj.by_node.get(&u) {
-                for &(v_global, w) in nbrs {
-                    if let Some(&v_local) = node_to_local.get(&v_global) {
-                        csr_nbrs.push((v_local, w));
-                    }
-                }
-            }
-            csr_off.push(csr_nbrs.len());
-        }
-    } else {
-        csr_off.resize(k + 1, 0);
-    }
-
-    // Adjacency list for local cannot-link edges: O(|CL_comp|)
     let mut cl_adj: Vec<Vec<usize>> = vec![Vec::new(); k];
     for &(i, j) in local_cl {
         cl_adj[i].push(j);
         cl_adj[j].push(i);
     }
 
-    // Assign nodes greedily in O(|V| + |E_comp| + |CL_comp|) by visiting only clusters incident to `u`.
-    let mut assigned = vec![UNASSIGNED; k];
-    let mut clusters: Vec<Vec<u32>> = Vec::new();
+    let n_kr = key_groups.len();
+    let mut node_keys: Vec<Vec<(usize, u64)>> = vec![Vec::new(); k];
+    for (r_idx, kg) in key_groups.iter().enumerate() {
+        for &(u, h) in kg {
+            node_keys[u].push((r_idx, h));
+        }
+    }
+
+    let node_srcs: Option<Vec<Option<u16>>> = if link_only_sources.is_some() {
+        Some(comp.iter().map(|&r| link_only_sources.get(r as usize)).collect())
+    } else {
+        None
+    };
+
+    // Traverse in deterministic canonical RecordId order during Phase 1 (so high-degree bridge
+    // endpoints don't prematurely fuse adjacent cliques before clique cores form), then let
+    // Phase 2 sparse local-move refinement pull stars and hubs together.
+    let order: Vec<usize> = (0..k).collect();
+
+    let mut assign = vec![usize::MAX; k];
     let mut cluster_sizes: Vec<usize> = Vec::new();
-    // Optional per-cluster source counts for `link_only` mode (neutralizing same-source absent edges).
-    let mut cluster_src_counts: Vec<FastMap<SourceId, usize>> = Vec::new();
+    let mut cluster_src_counts: Vec<FastMap<u16, usize>> = Vec::new();
+    // Per cluster, per key-group rule: Some((key_hash, member_count_with_key))
+    let mut cluster_keys: Vec<Vec<Option<(u64, usize)>>> = Vec::new();
 
-    // Reusable per-step scratch buffers indexed by `cid` using generation stamps (zero O(#clusters) clears!).
-    let mut stamp = 0u32;
-    let mut touched_stamp: Vec<u32> = Vec::new();
-    let mut forbidden_stamp: Vec<u32> = Vec::new();
-    let mut edge_sum: Vec<f64> = Vec::new();
-    let mut edge_cnt: Vec<usize> = Vec::new();
-    let mut touched_cids: Vec<usize> = Vec::new();
+    // Scratch buffers reused per node for O(deg(u)) candidate evaluation
+    let mut touched: Vec<usize> = Vec::new();
+    let mut edge_sum_by_c: FastMap<usize, (f64, usize)> = FastMap::default();
+    let mut forbidden_c: FastSet<usize> = FastSet::default();
 
-    for u in 0..k {
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            touched_stamp.fill(0);
-            forbidden_stamp.fill(0);
-            stamp = 1;
+    let eval_gain_for = |u: usize,
+                         cid: usize,
+                         sum_w: f64,
+                         penalized_edge_cnt: usize,
+                         exclude_self: bool,
+                         cluster_sizes: &[usize],
+                         cluster_src_counts: &[FastMap<u16, usize>]|
+     -> f64 {
+        let total_others = cluster_sizes[cid].saturating_sub(usize::from(exclude_self));
+        let same_src_others = if let Some(ref ns) = node_srcs
+            && let Some(su) = ns[u]
+        {
+            cluster_src_counts[cid].get(&su).copied().unwrap_or(0).saturating_sub(usize::from(exclude_self))
+        } else {
+            0
+        };
+        let eligible_others = total_others.saturating_sub(same_src_others);
+        let missing_cnt = eligible_others.saturating_sub(penalized_edge_cnt);
+        sum_w - cfg.missing_edge_penalty * (missing_cnt as f64)
+    };
+
+    let key_conflict = |u: usize, cid: usize, cluster_keys: &[Vec<Option<(u64, usize)>>]| -> bool {
+        if n_kr == 0 || node_keys[u].is_empty() {
+            return false;
         }
-        touched_cids.clear();
-
-        // Mark clusters containing any cannot-link neighbor of `u` as forbidden in O(deg_CL(u))
-        for &cl_v in &cl_adj[u] {
-            let cid = assigned[cl_v];
-            if cid != UNASSIGNED {
-                forbidden_stamp[cid as usize] = stamp;
-            }
-        }
-
-        let su = link_only_source_ids.and_then(|s| s.get(comp[u] as usize).copied());
-
-        // Accumulate incident edges from `u` to already-assigned neighbors in O(deg(u))
-        let start = csr_off[u];
-        let end = csr_off[u + 1];
-        for &(v, p) in &csr_nbrs[start..end] {
-            let cid_u32 = assigned[v];
-            if cid_u32 == UNASSIGNED {
-                continue;
-            }
-            let cid = cid_u32 as usize;
-            if forbidden_stamp[cid] == stamp {
-                continue;
-            }
-            if touched_stamp[cid] != stamp {
-                touched_stamp[cid] = stamp;
-                edge_sum[cid] = 0.0;
-                edge_cnt[cid] = 0;
-                touched_cids.push(cid);
-            }
-            edge_sum[cid] += f64::from(p) - cfg.cut_threshold;
-            if su.is_none() || link_only_source_ids.and_then(|s| s.get(comp[v] as usize).copied()) != su {
-                edge_cnt[cid] += 1;
-            }
-        }
-
-        let mut best_c: Option<usize> = None;
-        let mut best_gain = 0.0_f64;
-        for &cid in &touched_cids {
-            let same_src = su.map_or(0, |s| cluster_src_counts.get(cid).and_then(|m| m.get(&s).copied()).unwrap_or(0));
-            let missing = cluster_sizes[cid].saturating_sub(edge_cnt[cid]).saturating_sub(same_src);
-            let gain = edge_sum[cid] - (missing as f64) * cfg.missing_edge_penalty;
-            if gain > best_gain
-                || (gain > 0.0 && gain.total_cmp(&best_gain).is_eq() && best_c.is_some_and(|bc| cid < bc))
+        let ck = &cluster_keys[cid];
+        for &(r_idx, h) in &node_keys[u] {
+            if let Some((existing_h, cnt)) = ck[r_idx]
+                && cnt > 0
+                && existing_h != h
             {
+                return true;
+            }
+        }
+        false
+    };
+
+    let add_node = |u: usize,
+                    cid: usize,
+                    assign: &mut [usize],
+                    cluster_sizes: &mut [usize],
+                    cluster_src_counts: &mut [FastMap<u16, usize>],
+                    cluster_keys: &mut [Vec<Option<(u64, usize)>>]| {
+        assign[u] = cid;
+        cluster_sizes[cid] += 1;
+        if let Some(ref ns) = node_srcs
+            && let Some(su) = ns[u]
+        {
+            *cluster_src_counts[cid].entry(su).or_insert(0) += 1;
+        }
+        for &(r_idx, h) in &node_keys[u] {
+            match &mut cluster_keys[cid][r_idx] {
+                Some((_, cnt)) => *cnt += 1,
+                slot => *slot = Some((h, 1)),
+            }
+        }
+    };
+
+    let remove_node = |u: usize,
+                       cid: usize,
+                       cluster_sizes: &mut [usize],
+                       cluster_src_counts: &mut [FastMap<u16, usize>],
+                       cluster_keys: &mut [Vec<Option<(u64, usize)>>]| {
+        cluster_sizes[cid] -= 1;
+        if let Some(ref ns) = node_srcs
+            && let Some(su) = ns[u]
+            && let Some(c) = cluster_src_counts[cid].get_mut(&su)
+        {
+            *c -= 1;
+        }
+        for &(r_idx, _) in &node_keys[u] {
+            if let Some((_, cnt)) = &mut cluster_keys[cid][r_idx] {
+                *cnt -= 1;
+                if *cnt == 0 {
+                    cluster_keys[cid][r_idx] = None;
+                }
+            }
+        }
+    };
+
+    // Phase 1: Hub-first sparse greedy placement (O(|E|))
+    for &u in &order {
+        touched.clear();
+        edge_sum_by_c.clear();
+        forbidden_c.clear();
+        for &v in &cl_adj[u] {
+            let cv = assign[v];
+            if cv != usize::MAX {
+                forbidden_c.insert(cv);
+            }
+        }
+        let su = node_srcs.as_ref().and_then(|ns| ns[u]);
+        for &(v, w) in &adj[u] {
+            let cv = assign[v];
+            if cv == usize::MAX {
+                continue;
+            }
+            let same_src = su.is_some() && node_srcs.as_ref().and_then(|ns| ns[v]) == su;
+            let inc = usize::from(!same_src);
+            edge_sum_by_c
+                .entry(cv)
+                .and_modify(|e| {
+                    e.0 += w;
+                    e.1 += inc;
+                })
+                .or_insert_with(|| {
+                    touched.push(cv);
+                    (w, inc)
+                });
+        }
+        let mut best_c = None;
+        let mut best_gain = 0.0_f64;
+        for &cid in &touched {
+            if forbidden_c.contains(&cid) || key_conflict(u, cid, &cluster_keys) {
+                continue;
+            }
+            let (sum_w, pen_cnt) = edge_sum_by_c[&cid];
+            let gain = eval_gain_for(u, cid, sum_w, pen_cnt, false, &cluster_sizes, &cluster_src_counts);
+            if gain > best_gain {
                 best_gain = gain;
                 best_c = Some(cid);
             }
         }
-
-        if let Some(cid) = best_c {
-            assigned[u] = cid as u32;
-            clusters[cid].push(comp[u]);
-            cluster_sizes[cid] += 1;
-            if let Some(s) = su {
-                *cluster_src_counts[cid].entry(s).or_insert(0) += 1;
-            }
+        let target = if let Some(cid) = best_c {
+            cid
         } else {
-            let new_cid = clusters.len();
-            assigned[u] = new_cid as u32;
-            clusters.push(vec![comp[u]]);
-            cluster_sizes.push(1);
-            touched_stamp.push(0);
-            forbidden_stamp.push(0);
-            edge_sum.push(0.0);
-            edge_cnt.push(0);
-            if link_only_source_ids.is_some() {
-                let mut m = FastMap::default();
-                if let Some(s) = su {
-                    m.insert(s, 1);
+            let cid = cluster_sizes.len();
+            cluster_sizes.push(0);
+            cluster_src_counts.push(FastMap::default());
+            cluster_keys.push(vec![None; n_kr]);
+            cid
+        };
+        add_node(u, target, &mut assign, &mut cluster_sizes, &mut cluster_src_counts, &mut cluster_keys);
+    }
+
+    // Phase 2: Sparse local-move refinement (up to 6 rounds, strictly improves objective)
+    for _ in 0..6 {
+        let mut moved = false;
+        for &u in &order {
+            let cur_c = assign[u];
+            touched.clear();
+            edge_sum_by_c.clear();
+            forbidden_c.clear();
+            for &v in &cl_adj[u] {
+                let cv = assign[v];
+                if cv != cur_c {
+                    forbidden_c.insert(cv);
                 }
-                cluster_src_counts.push(m);
             }
+            let su = node_srcs.as_ref().and_then(|ns| ns[u]);
+            for &(v, w) in &adj[u] {
+                let cv = assign[v];
+                let same_src = su.is_some() && node_srcs.as_ref().and_then(|ns| ns[v]) == su;
+                let inc = usize::from(!same_src);
+                edge_sum_by_c
+                    .entry(cv)
+                    .and_modify(|e| {
+                        e.0 += w;
+                        e.1 += inc;
+                    })
+                    .or_insert_with(|| {
+                        if cv != cur_c {
+                            touched.push(cv);
+                        }
+                        (w, inc)
+                    });
+            }
+            let (cur_w, cur_pen) = edge_sum_by_c.get(&cur_c).copied().unwrap_or((0.0, 0));
+            let cur_gain = eval_gain_for(u, cur_c, cur_w, cur_pen, true, &cluster_sizes, &cluster_src_counts);
+
+            let mut best_target: Option<usize> = None;
+            let mut best_delta = 1e-9_f64;
+            if cluster_sizes[cur_c] > 1 && (0.0 - cur_gain) > best_delta {
+                best_delta = -cur_gain;
+                best_target = Some(usize::MAX);
+            }
+            for &cid in &touched {
+                if cluster_sizes[cid] == 0 || forbidden_c.contains(&cid) || key_conflict(u, cid, &cluster_keys) {
+                    continue;
+                }
+                let (sum_w, pen_cnt) = edge_sum_by_c[&cid];
+                let new_gain = eval_gain_for(u, cid, sum_w, pen_cnt, false, &cluster_sizes, &cluster_src_counts);
+                let delta = new_gain - cur_gain;
+                if delta > best_delta {
+                    best_delta = delta;
+                    best_target = Some(cid);
+                }
+            }
+            if let Some(target) = best_target {
+                remove_node(u, cur_c, &mut cluster_sizes, &mut cluster_src_counts, &mut cluster_keys);
+                let dest = if target == usize::MAX {
+                    let cid = cluster_sizes.len();
+                    cluster_sizes.push(0);
+                    cluster_src_counts.push(FastMap::default());
+                    cluster_keys.push(vec![None; n_kr]);
+                    cid
+                } else {
+                    target
+                };
+                add_node(u, dest, &mut assign, &mut cluster_sizes, &mut cluster_src_counts, &mut cluster_keys);
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
         }
     }
 
-    clusters
+    let mut grouped: Vec<Vec<u32>> = vec![Vec::new(); cluster_sizes.len()];
+    for (u, &cid) in assign.iter().enumerate() {
+        grouped[cid].push(comp[u]);
+    }
+    grouped.into_iter().filter(|c| !c.is_empty()).collect()
 }
 
 /// Build canonical Golden Records for every cluster using per-column survivorship strategies.
@@ -1526,5 +1706,30 @@ mod tests {
                 b.0
             );
         }
+    }
+
+    #[test]
+    fn large_link_only_star_and_anti_chaining_false_cannot_link_preserve_valid_clusters() {
+        // 260 Source-0 leaves connected to 1 Source-1 hub (RecordId 260, highest ID!).
+        // Exercises `refine_large_component_sparse` (> 256 nodes): hub-first ordering must keep the whole star intact.
+        let n = 261usize;
+        let mut sources = vec![SourceId(0); n];
+        sources[260] = SourceId(1);
+        let pairs: Vec<ScoredPair> = (0..260u32).map(|i| pair(i, 260, 0.96, false)).collect();
+        let res = cluster_records_with_sources(n, &pairs, &[], Some(&sources), &ClusterConfig::default());
+        assert_eq!(res.cluster_count(), 1, "261-node LinkOnly star must not shatter");
+
+        // anti_chaining = false with one cannot-link in a 4-node chain:
+        // 0 -- 1 -- 2 -- 3, cannot-link (0, 2): must separate 0 and 2 without shattering {1, 2, 3}.
+        let chain_pairs = vec![pair(0, 1, 0.90, false), pair(1, 2, 0.95, false), pair(2, 3, 0.95, false)];
+        let cfg = ClusterConfig {
+            match_threshold: 0.85,
+            anti_chaining: false,
+            cut_threshold: 0.92,
+            missing_edge_penalty: 0.50,
+        };
+        let res_chain = cluster_records(4, &chain_pairs, &[(RecordId(0), RecordId(2))], &cfg);
+        assert_ne!(res_chain.record_to_cluster[0], res_chain.record_to_cluster[2]);
+        assert_eq!(res_chain.record_to_cluster[2], res_chain.record_to_cluster[3]);
     }
 }

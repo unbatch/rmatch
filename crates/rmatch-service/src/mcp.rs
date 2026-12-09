@@ -94,11 +94,25 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "record": { "type": "object", "additionalProperties": true },
-                    "top_k": { "type": "integer", "default": 10 },
-                    "min_probability": { "type": "number", "default": 0.5 },
+                    "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
+                    "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
                     "group_by_cluster": { "type": "boolean", "default": false }
                 },
                 "required": ["record"]
+            }
+        },
+        {
+            "name": "rmatch_match_batch",
+            "description": "Match a batch of entity records (up to 1000) against the RMATCH01 index.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "records": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+                    "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
+                    "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+                    "group_by_cluster": { "type": "boolean", "default": false }
+                },
+                "required": ["records"]
             }
         },
         {
@@ -151,19 +165,65 @@ fn tool_definitions() -> Value {
     ])
 }
 
+fn parse_opt_usize(args: &Value, key: &str, default: usize) -> Result<usize, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| format!("'{key}' must be a non-negative integer"))?;
+            usize::try_from(n).map_err(|_| format!("'{key}' out of range"))
+        }
+    }
+}
+
+fn parse_opt_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let x = v.as_f64().ok_or_else(|| format!("'{key}' must be a number"))?;
+            if !x.is_finite() {
+                return Err(format!("'{key}' must be finite"));
+            }
+            Ok(x)
+        }
+    }
+}
+
+fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
 fn dispatch_tool(index: &RmatchIndex, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "rmatch_match" => {
             let rec = json_value_to_record_map(args.get("record").ok_or("missing 'record' object")?)?;
-            let top_k =
-                usize::try_from(args.get("top_k").and_then(Value::as_u64).unwrap_or(10)).unwrap_or(200).clamp(1, 200);
-            let min_prob = args.get("min_probability").and_then(Value::as_f64).unwrap_or(0.5);
-            if !min_prob.is_finite() {
-                return Err("min_probability must be finite".to_string());
-            }
-            let group_by_cluster = args.get("group_by_cluster").and_then(Value::as_bool).unwrap_or(false);
+            let top_k = parse_opt_usize(args, "top_k", 10)?.min(200);
+            let min_prob = parse_opt_f64(args, "min_probability", 0.5)?;
+            let group_by_cluster = parse_opt_bool(args, "group_by_cluster", false)?;
             let resp = index.match_record_grouped(&rec, top_k, min_prob.clamp(0.0, 1.0), group_by_cluster);
             serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        "rmatch_match_batch" => {
+            let arr = args.get("records").and_then(Value::as_array).ok_or("missing 'records' array")?;
+            if arr.len() > 1_000 {
+                return Err(format!("batch size {} exceeds MCP limit of 1000", arr.len()));
+            }
+            let top_k = parse_opt_usize(args, "top_k", 10)?.min(200);
+            let min_prob = parse_opt_f64(args, "min_probability", 0.5)?.clamp(0.0, 1.0);
+            let group_by_cluster = parse_opt_bool(args, "group_by_cluster", false)?;
+            let mut results = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let rec = json_value_to_record_map(item).map_err(|e| format!("record[{i}]: {e}"))?;
+                let resp = index.match_record_grouped(&rec, top_k, min_prob, group_by_cluster);
+                results.push(json!({
+                    "index": i,
+                    "candidates_evaluated": resp.candidates_evaluated,
+                    "hits": resp.hits,
+                }));
+            }
+            Ok(json!({ "count": results.len(), "results": results }))
         }
         "rmatch_explain" => {
             if let (Some(l), Some(r)) =
@@ -196,10 +256,8 @@ fn dispatch_tool(index: &RmatchIndex, name: &str, args: &Value) -> Result<Value,
             serde_json::to_value(view).map_err(|e| e.to_string())
         }
         "rmatch_list_clusters" => {
-            let limit =
-                usize::try_from(args.get("limit").and_then(Value::as_u64).unwrap_or(25)).unwrap_or(200).clamp(1, 200);
-            let min_size =
-                usize::try_from(args.get("min_size").and_then(Value::as_u64).unwrap_or(2)).unwrap_or(2).max(1);
+            let limit = parse_opt_usize(args, "limit", 25)?.clamp(1, 200);
+            let min_size = parse_opt_usize(args, "min_size", 2)?.max(1);
             let clusters = index.top_clusters(limit, min_size);
             Ok(json!({ "count": clusters.len(), "clusters": clusters }))
         }

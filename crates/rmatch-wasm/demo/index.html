@@ -57,6 +57,13 @@ r6,Әлия Серікова,880220400551,1988-02-20,+7 702 111 22 33,Алмат
 r7,Aliya Serikova,880220400551,20.02.1988,87021112233,Almaty</textarea>
     <div class="controls">
       <input type="file" id="fileInput" accept=".csv,.txt">
+      <select id="presetSelect" style="background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 10px;font-size:12px">
+        <option value="">Model: Auto-detect</option>
+        <option value="person_kz">Preset: person_kz</option>
+        <option value="person_global">Preset: person_global</option>
+        <option value="company">Preset: company</option>
+        <option value="product">Preset: product</option>
+      </select>
       <label class="muted"><input type="checkbox" id="chkEm"> Run Multi-Pass EM</label>
       <button id="btnRun" type="button">Deduplicate Locally (WASM)</button>
       <button id="btnDownload" class="secondary" type="button" disabled>Download Golden CSV</button>

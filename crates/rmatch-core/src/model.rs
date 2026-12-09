@@ -230,7 +230,7 @@ pub struct ComparisonRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case")]
 pub enum SurvivorshipStrategy {
-    /// Pick the most frequent non-empty value (ties broken by longest, then lexicographically).
+    /// Pick the most frequent non-empty value (ties broken by Unicode char length, UTF-8 byte length, then lowest `RecordId`).
     #[default]
     MostFrequent,
     /// Pick the longest non-empty value.
@@ -1020,24 +1020,54 @@ impl ModelSpec {
                 return Err(bad(format!("blocking rule '{}' max_block_size must be >= 2", b.name())));
             }
             match b {
-                BlockingRule::Equi { fields, .. } if fields.is_empty() => {
-                    return Err(bad(format!("equi blocking rule '{}' requires at least one field", b.name())));
+                BlockingRule::Equi { fields, .. } => {
+                    if fields.is_empty() {
+                        return Err(bad(format!("equi blocking rule '{}' requires at least one field", b.name())));
+                    }
+                    for f in fields {
+                        if f.column.trim().is_empty() {
+                            return Err(bad(format!(
+                                "equi blocking rule '{}' contains an empty column name",
+                                b.name()
+                            )));
+                        }
+                        if f.prefix_len.is_some() && f.suffix_len.is_some() {
+                            return Err(bad(format!(
+                                "equi blocking rule '{}' field '{}' cannot set both prefix_len and suffix_len",
+                                b.name(),
+                                f.column
+                            )));
+                        }
+                    }
                 }
-                BlockingRule::SortedNeighborhood { window, .. } if *window == 0 => {
-                    return Err(bad(format!("sorted_neighborhood rule '{}' window must be >= 1", b.name())));
+                BlockingRule::SortedNeighborhood { column, window, .. } => {
+                    if column.trim().is_empty() {
+                        return Err(bad(format!("sorted_neighborhood rule '{}' column cannot be empty", b.name())));
+                    }
+                    if *window == 0 || *window > 10_000 {
+                        return Err(bad(format!(
+                            "sorted_neighborhood rule '{}' window must be in 1..=10000, got {window}",
+                            b.name()
+                        )));
+                    }
                 }
-                BlockingRule::MinHashLsh { num_hashes, bands, .. }
+                BlockingRule::MinHashLsh { column, num_hashes, bands, .. } => {
+                    if column.trim().is_empty() {
+                        return Err(bad(format!("minhash_lsh rule '{}' column cannot be empty", b.name())));
+                    }
                     if *num_hashes == 0
+                        || *num_hashes > 4096
                         || *bands == 0
+                        || *bands > 256
                         || *bands > *num_hashes
-                        || !num_hashes.is_multiple_of(*bands) =>
-                {
-                    return Err(bad(format!(
-                        "minhash_lsh rule '{}' requires num_hashes ({num_hashes}) divisible by bands ({bands})",
-                        b.name()
-                    )));
+                        || !num_hashes.is_multiple_of(*bands)
+                    {
+                        return Err(bad(format!(
+                            "minhash_lsh rule '{}' requires num_hashes ({num_hashes}, 1..=4096) divisible by bands ({bands}, 1..=256)",
+                            b.name()
+                        )));
+                    }
                 }
-                _ => {}
             }
         }
         if self.comparisons.is_empty() {
@@ -1060,14 +1090,33 @@ impl ModelSpec {
             if c.levels.last().is_none_or(|l| l.threshold.is_some()) {
                 return Err(bad(format!("comparison '{}' final level must be catch-all (threshold omitted)", c.name)));
             }
-            for lv in &c.levels {
-                if let Some(t) = lv.threshold
-                    && !t.is_finite()
-                {
-                    return Err(bad(format!(
-                        "comparison '{}' level '{}' threshold must be finite, got {}",
-                        c.name, lv.label, t
-                    )));
+            let is_dist = c.comparator.is_distance();
+            let mut prev_t: Option<f64> = None;
+            for (lv_idx, lv) in c.levels.iter().enumerate() {
+                let is_last = lv_idx + 1 == c.levels.len();
+                if !is_last {
+                    let Some(t) = lv.threshold else {
+                        return Err(bad(format!(
+                            "comparison '{}' non-final level '{}' must define a threshold",
+                            c.name, lv.label
+                        )));
+                    };
+                    if !t.is_finite() {
+                        return Err(bad(format!(
+                            "comparison '{}' level '{}' threshold must be finite, got {}",
+                            c.name, lv.label, t
+                        )));
+                    }
+                    if let Some(pt) = prev_t {
+                        let invalid_order = if is_dist { t < pt } else { t > pt };
+                        if invalid_order {
+                            return Err(bad(format!(
+                                "comparison '{}' thresholds out of order at level '{}' ({t} after {pt})",
+                                c.name, lv.label
+                            )));
+                        }
+                    }
+                    prev_t = Some(t);
                 }
                 if !lv.m.is_finite() || !lv.u.is_finite() || lv.m <= 0.0 || lv.m >= 1.0 || lv.u <= 0.0 || lv.u >= 1.0 {
                     return Err(bad(format!(

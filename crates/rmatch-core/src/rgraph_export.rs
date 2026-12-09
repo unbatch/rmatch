@@ -13,7 +13,7 @@
 //!   - `POSSIBLE_MATCH` (`SourceRecord <-> SourceRecord`, undirected, `EdgeAttrs` = `match_probability`, `match_weight`)
 //!   - `HAS_ATTR` (`SourceRecord -> Attribute`, directed)
 //!   - Optional `CANNOT_LINK` (`SourceRecord <-> SourceRecord`, undirected, when `model.rgraph_emit_cannot_link = true`)
-//! - Optional `KeyRadixIndex` (section 38, 4 KiB page-fence every 512th `key_hashes` entry) for `<= 1` NVMe I/O resolution.
+//! - Native optional `MetadataJson` (section 28) and compressed Roaring/bitpacked `LabelIndex` (section 35) verified by `rgraph inspect --verify`.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_family = "wasm"))]
@@ -45,7 +45,6 @@ const SECTION_ALIGN: u64 = 64;
 const HEADER_FIXED_BYTES: usize = 44;
 const DIR_ENTRY_BYTES: usize = 40;
 const FORWARD_BIT: u8 = 0x80;
-const KEY_RADIX_STRIDE: usize = 512;
 
 const LABEL_GOLDEN_ENTITY: u8 = 1;
 const LABEL_SOURCE_RECORD: u8 = 2;
@@ -323,8 +322,16 @@ pub fn write_rgraph01_external(
     model: &ModelSpec,
     out: &ExternalResolutionOutput,
 ) -> io::Result<RgraphExportStats> {
-    let c_count = out.clusters.cluster_count() as u32;
-    let n_count = store.len() as u32;
+    let c_count = u32::try_from(out.clusters.cluster_count())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 cluster_count exceeds u32::MAX"))?;
+    let n_count = u32::try_from(store.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 record_count exceeds u32::MAX"))?;
+    if u64::from(c_count) + u64::from(n_count) > u64::from(u32::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RGRAPH01 total nodes (GoldenEntity + SourceRecord) exceed u32::MAX",
+        ));
+    }
     let mut keys: Vec<String> = Vec::with_capacity(c_count as usize + n_count as usize);
     let mut names: Vec<String> = Vec::with_capacity(c_count as usize + n_count as usize);
     let mut labels: Vec<u8> = Vec::with_capacity(c_count as usize + n_count as usize);
@@ -426,7 +433,9 @@ pub fn write_rgraph01_external(
             let attr_nid = if let Some(&nid) = attr_node_map.get(&attr_key) {
                 nid
             } else {
-                let nid = keys.len() as u32;
+                let nid = u32::try_from(keys.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 total node count exceeds u32::MAX")
+                })?;
                 keys.push(attr_key.clone());
                 names.push(format!("{col_name}={raw}"));
                 labels.push(LABEL_ATTRIBUTE);
@@ -462,7 +471,8 @@ fn collect_in_memory_inputs(
     golden_records: &[GoldenRecord],
     scored_pairs: &[ScoredPair],
 ) -> io::Result<GraphBuildInputs> {
-    let c_count = clusters.cluster_count() as u32;
+    let c_count = u32::try_from(clusters.cluster_count())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 cluster_count exceeds u32::MAX"))?;
     if !golden_records.is_empty() && golden_records.len() != clusters.cluster_count() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -474,7 +484,14 @@ fn collect_in_memory_inputs(
         ));
     }
 
-    let n_count = table.len() as u32;
+    let n_count = u32::try_from(table.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 record_count exceeds u32::MAX"))?;
+    if u64::from(c_count) + u64::from(n_count) > u64::from(u32::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RGRAPH01 total nodes (GoldenEntity + SourceRecord) exceed u32::MAX",
+        ));
+    }
     let mut keys: Vec<String> = Vec::with_capacity(c_count as usize + n_count as usize);
     let mut names: Vec<String> = Vec::with_capacity(c_count as usize + n_count as usize);
     let mut labels: Vec<u8> = Vec::with_capacity(c_count as usize + n_count as usize);
@@ -595,7 +612,9 @@ fn collect_in_memory_inputs(
             let attr_nid = if let Some(&nid) = attr_node_map.get(&attr_key) {
                 nid
             } else {
-                let nid = keys.len() as u32;
+                let nid = u32::try_from(keys.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 total node count exceeds u32::MAX")
+                })?;
                 keys.push(attr_key.clone());
                 names.push(format!("{col_name}={raw}"));
                 labels.push(LABEL_ATTRIBUTE);
@@ -648,10 +667,6 @@ fn write_rgraph01_atomic(path: &Path, dataset: &str, inputs: GraphBuildInputs) -
             return Err(e);
         }
     };
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -762,7 +777,7 @@ fn write_rgraph01_to_writer<W: Write>(
     }
     drop(row_scratch);
 
-    // 5. Build Key & Name sections + sorted `(fnv1a_64(key), node_id)` index + 4 KiB page-fence `KeyRadixIndex`
+    // 5. Build Key & Name sections + sorted `(fnv1a_64(key), node_id)` index
     let mut key_blob = Vec::new();
     let mut key_off = Vec::with_capacity(node_count + 1);
     key_off.push(0u64);
@@ -777,7 +792,6 @@ fn write_rgraph01_to_writer<W: Write>(
     let key_hashes: Vec<u64> = key_pairs.iter().map(|&(h, _)| h).collect();
     let key_nodes: Vec<u32> = key_pairs.iter().map(|&(_, id)| id).collect();
     drop(key_pairs);
-    let key_radix: Vec<u64> = key_hashes.iter().step_by(KEY_RADIX_STRIDE).copied().collect();
 
     let mut name_blob = Vec::new();
     let mut name_off = Vec::with_capacity(node_count + 1);
@@ -792,10 +806,23 @@ fn write_rgraph01_to_writer<W: Write>(
     let na = node_attrs.finish();
     let ea = edge_attrs.finish();
 
-    // 7. Encode RGRAPH01 SchemaBlob + GraphStats
+    // 7. Encode RGRAPH01 SchemaBlob + native MetadataJson (28) + compressed LabelIndex (35)
+    let _ = min_explicit_weight;
     let schema_bytes = encode_rgraph_schema(alpha, emit_cannot_link);
-    let graph_stats_bytes =
-        encode_graph_stats(if min_explicit_weight.is_finite() { min_explicit_weight } else { f64::NAN });
+    let label_index_bytes = encode_rgraph_label_index(&labels);
+    let metadata_json = serde_json::json!({
+        "generator": "rmatch",
+        "generator_version": env!("CARGO_PKG_VERSION"),
+        "dataset": dataset,
+        "golden_entities": c_count,
+        "source_records": n_count,
+        "attribute_nodes": attr_count,
+        "emit_cannot_link": emit_cannot_link,
+    });
+    let metadata_bytes =
+        serde_json::to_vec(&metadata_json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let node_count_u32 = u32::try_from(node_count)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 total node count exceeds u32::MAX"))?;
 
     let csr_off_sec = if use_u64_csr {
         RgraphSec::from_slice(2, &csr_off_u64, false)
@@ -832,13 +859,13 @@ fn write_rgraph01_to_writer<W: Write>(
         RgraphSec::from_slice(25, &ea.names, false),
         RgraphSec::from_slice(26, &ea.tags, false),
         RgraphSec::from_slice(27, &ea.values, false),
-        // Optional NodeHotScores (32), KeyRadixIndex (38), GraphStats (41)
+        // Native RGRAPH01 optional MetadataJson (28), NodeHotScores (32), LabelIndex (35)
+        RgraphSec::from_slice(28, &metadata_bytes, true),
         RgraphSec::from_slice(32, &hot_scores, true),
     ];
-    if !key_radix.is_empty() {
-        sections.push(RgraphSec::from_slice(38, &key_radix, true));
+    if !label_index_bytes.is_empty() {
+        sections.push(RgraphSec::from_slice(35, &label_index_bytes, true));
     }
-    sections.push(RgraphSec::from_slice(41, &graph_stats_bytes, true));
 
     let dataset_bytes = dataset.as_bytes();
     let header_end = align_up((HEADER_FIXED_BYTES + dataset_bytes.len()) as u64, 8) as usize;
@@ -861,7 +888,7 @@ fn write_rgraph01_to_writer<W: Write>(
     hdr.extend_from_slice(RGRAPH_MAGIC);
     hdr.extend_from_slice(&RGRAPH_FORMAT_VERSION.to_le_bytes());
     hdr.extend_from_slice(&header_flags.to_le_bytes());
-    hdr.extend_from_slice(&(node_count as u32).to_le_bytes());
+    hdr.extend_from_slice(&node_count_u32.to_le_bytes());
     hdr.extend_from_slice(&edge_count.to_le_bytes());
     hdr.extend_from_slice(&created_at.to_le_bytes());
     hdr.extend_from_slice(&(entries.len() as u32).to_le_bytes());
@@ -967,13 +994,150 @@ fn encode_rgraph_schema(alpha: f64, emit_cannot_link: bool) -> Vec<u8> {
     out
 }
 
-fn encode_graph_stats(min_explicit_weight: f64) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&1u32.to_le_bytes());
-    out[4..8].copy_from_slice(&0u32.to_le_bytes());
-    let stored =
-        if min_explicit_weight.is_finite() && min_explicit_weight > 0.0 { min_explicit_weight } else { f64::NAN };
-    out[8..16].copy_from_slice(&stored.to_le_bytes());
+/// Encode an `RGRAPH01` `SectionKind::LabelIndex` (section 35) binary payload matching
+/// `rgraph-core::label_index::LabelIndex::build` (Array / Bitset / Run 16-bit chunks).
+fn encode_rgraph_label_index(labels: &[u8]) -> Vec<u8> {
+    const INDEX_VERSION: u32 = 1;
+    const HEADER_BYTES: usize = 8;
+    const LABEL_ENTRY_BYTES: usize = 16;
+    const CHUNK_HEADER_BYTES: usize = 12;
+    const BITSET_WORDS: usize = 1024;
+    const BITSET_BYTES: usize = BITSET_WORDS * 8;
+    const CONTAINER_ARRAY: u8 = 1;
+    const CONTAINER_BITSET: u8 = 2;
+    const CONTAINER_RUN: u8 = 3;
+    type EncodedChunk = (u16, u8, u16, Vec<u8>);
+
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let num_labels = (labels.iter().copied().max().unwrap_or(0) as usize) + 1;
+    let mut active_key: Vec<Option<u16>> = vec![None; num_labels];
+    let mut active_lows: Vec<Vec<u16>> = (0..num_labels).map(|_| Vec::new()).collect();
+    let mut label_chunks: Vec<Vec<EncodedChunk>> = (0..num_labels).map(|_| Vec::new()).collect();
+    let mut cardinalities: Vec<u32> = vec![0; num_labels];
+
+    let encode_chunk = |lows: &[u16]| -> (u8, u16, Vec<u8>) {
+        let card = lows.len();
+        let mut num_runs = 1usize;
+        for w in lows.windows(2) {
+            if u32::from(w[0]) + 1 != u32::from(w[1]) {
+                num_runs += 1;
+            }
+        }
+        let array_bytes = card * 2;
+        let run_bytes = num_runs * 4;
+        if run_bytes < array_bytes && run_bytes < BITSET_BYTES {
+            let mut payload = Vec::with_capacity(run_bytes);
+            let mut start = lows[0];
+            let mut prev = lows[0];
+            for &v in &lows[1..] {
+                if u32::from(prev) + 1 == u32::from(v) {
+                    prev = v;
+                } else {
+                    payload.extend_from_slice(&start.to_le_bytes());
+                    payload.extend_from_slice(&(prev - start).to_le_bytes());
+                    start = v;
+                    prev = v;
+                }
+            }
+            payload.extend_from_slice(&start.to_le_bytes());
+            payload.extend_from_slice(&(prev - start).to_le_bytes());
+            (CONTAINER_RUN, (num_runs - 1) as u16, payload)
+        } else if array_bytes <= BITSET_BYTES {
+            let mut payload = Vec::with_capacity(array_bytes);
+            for &v in lows {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            (CONTAINER_ARRAY, (card - 1) as u16, payload)
+        } else {
+            let mut words = [0u64; BITSET_WORDS];
+            for &v in lows {
+                words[(v >> 6) as usize] |= 1u64 << (v & 63);
+            }
+            let mut payload = Vec::with_capacity(BITSET_BYTES);
+            for w in words {
+                payload.extend_from_slice(&w.to_le_bytes());
+            }
+            (CONTAINER_BITSET, (card - 1) as u16, payload)
+        }
+    };
+
+    for (idx, &lbl) in labels.iter().enumerate() {
+        let l = lbl as usize;
+        let nid = idx as u32;
+        let hi = (nid >> 16) as u16;
+        let lo = (nid & 0xFFFF) as u16;
+        cardinalities[l] = cardinalities[l].saturating_add(1);
+        match active_key[l] {
+            Some(cur) if cur == hi => active_lows[l].push(lo),
+            Some(prev) => {
+                let (kind, param, payload) = encode_chunk(&active_lows[l]);
+                label_chunks[l].push((prev, kind, param, payload));
+                active_lows[l].clear();
+                active_lows[l].push(lo);
+                active_key[l] = Some(hi);
+            }
+            None => {
+                active_lows[l].push(lo);
+                active_key[l] = Some(hi);
+            }
+        }
+    }
+    for l in 0..num_labels {
+        if let Some(prev) = active_key[l]
+            && !active_lows[l].is_empty()
+        {
+            let (kind, param, payload) = encode_chunk(&active_lows[l]);
+            label_chunks[l].push((prev, kind, param, payload));
+            active_lows[l].clear();
+        }
+    }
+
+    let dir_end = HEADER_BYTES + num_labels * LABEL_ENTRY_BYTES;
+    let mut out = Vec::with_capacity(dir_end + 128);
+    out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+    out.extend_from_slice(&(num_labels as u32).to_le_bytes());
+    out.resize(dir_end, 0);
+
+    for l in 0..num_labels {
+        let chunks = &label_chunks[l];
+        let card = cardinalities[l];
+        let num_chunks = chunks.len() as u32;
+        let chunks_offset = if chunks.is_empty() {
+            0u64
+        } else {
+            let pad = (8 - (out.len() % 8)) % 8;
+            out.resize(out.len() + pad, 0);
+            out.len() as u64
+        };
+        let entry_base = HEADER_BYTES + l * LABEL_ENTRY_BYTES;
+        out[entry_base..entry_base + 4].copy_from_slice(&card.to_le_bytes());
+        out[entry_base + 4..entry_base + 8].copy_from_slice(&num_chunks.to_le_bytes());
+        out[entry_base + 8..entry_base + 16].copy_from_slice(&chunks_offset.to_le_bytes());
+
+        if chunks.is_empty() {
+            continue;
+        }
+        let block_start = out.len();
+        out.resize(block_start + chunks.len() * CHUNK_HEADER_BYTES, 0);
+        for (ci, (key, kind, param, payload)) in chunks.iter().enumerate() {
+            let align = if *kind == CONTAINER_BITSET { 8 } else { 2 };
+            let rem = out.len() % align;
+            if rem != 0 {
+                out.resize(out.len() + (align - rem), 0);
+            }
+            let rel_off = (out.len() - block_start) as u32;
+            let ch_base = block_start + ci * CHUNK_HEADER_BYTES;
+            out[ch_base..ch_base + 2].copy_from_slice(&key.to_le_bytes());
+            out[ch_base + 2] = *kind;
+            out[ch_base + 3] = 0;
+            out[ch_base + 4..ch_base + 6].copy_from_slice(&param.to_le_bytes());
+            out[ch_base + 6..ch_base + 8].copy_from_slice(&0u16.to_le_bytes());
+            out[ch_base + 8..ch_base + 12].copy_from_slice(&rel_off.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+    }
     out
 }
 
@@ -1036,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn rgraph_export_populates_node_attrs_edge_attrs_cannot_link_and_key_radix() {
+    fn rgraph_export_populates_node_attrs_edge_attrs_cannot_link_metadata_and_label_index() {
         let (table, _) = generate_synthetic_kz_dataset(80, 11);
         let mut model = ModelSpec::default_person_kz();
         model.rgraph_emit_cannot_link = true;
@@ -1046,26 +1210,30 @@ mod tests {
                 .unwrap();
         assert_eq!(&bytes[0..8], b"RGRAPH01");
         assert_eq!(stats.bytes_written as usize, bytes.len());
-        // Verify KeyRadixIndex (section kind 38) and non-empty NodeAttrs (kind 17) & EdgeAttrs (kind 23) exist
+        // Verify MetadataJson (28), LabelIndex (35), and non-empty NodeAttrs (17) & EdgeAttrs (23) exist
         let sec_count = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
         let ds_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
         let dir_start = align_up((HEADER_FIXED_BYTES + ds_len) as u64, 8) as usize;
-        let mut found_radix = false;
+        let mut found_metadata = false;
+        let mut found_label_index = false;
         let mut node_attr_rows = 0u64;
         let mut edge_attr_rows = 0u64;
         for i in 0..sec_count {
             let off = dir_start + i * DIR_ENTRY_BYTES;
             let kind = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
             let elem_len = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
-            if kind == 38 {
-                found_radix = elem_len > 0;
+            if kind == 28 {
+                found_metadata = elem_len > 0;
+            } else if kind == 35 {
+                found_label_index = elem_len > 0;
             } else if kind == 17 {
                 node_attr_rows = elem_len;
             } else if kind == 23 {
                 edge_attr_rows = elem_len;
             }
         }
-        assert!(found_radix, "KeyRadixIndex (sec 38) must be emitted");
+        assert!(found_metadata, "MetadataJson (sec 28) must be emitted");
+        assert!(found_label_index, "LabelIndex (sec 35) must be emitted");
         assert!(node_attr_rows >= u64::from(stats.golden_entities) * 2, "NodeAttrs must be populated");
         assert!(edge_attr_rows >= u64::from(stats.source_records), "EdgeAttrs must be populated");
     }

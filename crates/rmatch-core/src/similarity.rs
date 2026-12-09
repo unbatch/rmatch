@@ -468,29 +468,72 @@ pub fn monge_elkan(a: &str, b: &str) -> f64 {
     }
     let buf_a = TokenBuf::from_whitespace(a);
     let buf_b = TokenBuf::from_whitespace(b);
-    let ta = buf_a.as_slice();
-    let tb = buf_b.as_slice();
-    if ta.is_empty() || tb.is_empty() {
+    monge_elkan_tokens(buf_a.as_slice(), buf_b.as_slice())
+}
+
+/// Single-pass symmetric Monge-Elkan over pre-split token slices (zero heap allocs for `<= 16` tokens).
+#[inline]
+fn monge_elkan_tokens(ta: &[&str], tb: &[&str]) -> f64 {
+    let na = ta.len();
+    let nb = tb.len();
+    if na == 0 || nb == 0 {
         return 0.0;
     }
-    let dir = |src: &[&str], dst: &[&str]| -> f64 {
-        let mut sum = 0.0f64;
-        for &u in src {
-            let mut best = 0.0f64;
-            for &v in dst {
-                let s = token_soft_sim(u, v);
-                if s > best {
-                    best = s;
-                    if best >= 1.0 {
-                        break;
-                    }
-                }
-            }
-            sum += best;
-        }
-        sum / src.len() as f64
+    if na == 1 && nb == 1 {
+        return token_soft_sim(ta[0], tb[0]);
+    }
+    let mut row_stack = [0.0f64; 16];
+    let mut col_stack = [0.0f64; 16];
+    let mut row_heap = Vec::new();
+    let mut col_heap = Vec::new();
+    let row_best: &mut [f64] = if na <= 16 {
+        &mut row_stack[..na]
+    } else {
+        row_heap.resize(na, 0.0);
+        row_heap.as_mut_slice()
     };
-    f64::midpoint(dir(ta, tb), dir(tb, ta))
+    let col_best: &mut [f64] = if nb <= 16 {
+        &mut col_stack[..nb]
+    } else {
+        col_heap.resize(nb, 0.0);
+        col_heap.as_mut_slice()
+    };
+
+    for (i, &u) in ta.iter().enumerate() {
+        let mut rb = row_best[i];
+        for (j, &v) in tb.iter().enumerate() {
+            let s = token_soft_sim(u, v);
+            if s > rb {
+                rb = s;
+            }
+            if s > col_best[j] {
+                col_best[j] = s;
+            }
+        }
+        row_best[i] = rb;
+    }
+    let sum_a: f64 = row_best.iter().sum();
+    let sum_b: f64 = col_best.iter().sum();
+    f64::midpoint(sum_a / na as f64, sum_b / nb as f64)
+}
+
+#[inline]
+fn ascii_char_mask(s: &str) -> Option<u64> {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        if b >= 0x80 {
+            return None;
+        }
+        let bit = match b {
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'0'..=b'9' => 26 + u32::from(b - b'0'),
+            b' ' => continue,
+            _ => 36 + u32::from(b % 28),
+        };
+        mask |= 1u64 << bit;
+    }
+    Some(mask)
 }
 
 #[inline]
@@ -498,14 +541,18 @@ fn token_soft_sim(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
     }
-    // Initial-aware match: 1-char initial ("n") matching prefix of full token ("nurlan")
+    // Initial-aware match: 1-char alphabetic initial ("n") matching prefix of full token ("nurlan")
     let mut ca = a.chars();
     let mut cb = b.chars();
     if let (Some(fa), Some(fb)) = (ca.next(), cb.next())
         && fa == fb
+        && fa.is_alphabetic()
         && (ca.next().is_none() || cb.next().is_none())
     {
         return 0.90;
+    }
+    if a.bytes().all(|x| x.is_ascii_digit()) && b.bytes().all(|x| x.is_ascii_digit()) {
+        return damerau_levenshtein_sim(a, b);
     }
     jaro_winkler(a, b)
 }
@@ -525,33 +572,207 @@ pub fn alias_best_match(a: &str, b: &str, sep: &str) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let aliases_a = split_aliases(a, sep);
-    let aliases_b = split_aliases(b, sep);
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    // Zero-allocation stack path for delimiter-separated normalized alias strings (100% of AliasKzRuLat columns).
+    let a_json = ta.starts_with('[') && ta.ends_with(']');
+    let b_json = tb.starts_with('[') && tb.ends_with(']');
+    if !a_json && !b_json {
+        let sep_s = if sep.is_empty() { "|" } else { sep };
+        let mut stack_a = [""; 24];
+        let mut stack_b = [""; 24];
+        let mut heap_a = Vec::new();
+        let mut heap_b = Vec::new();
+        let slice_a = split_sep_stack(ta, sep_s, &mut stack_a, &mut heap_a);
+        let slice_b = split_sep_stack(tb, sep_s, &mut stack_b, &mut heap_b);
+        return alias_best_match_slices(slice_a, slice_b);
+    }
+
+    let aliases_a = split_aliases(ta, sep);
+    let aliases_b = split_aliases(tb, sep);
+    let refs_a: Vec<&str> = aliases_a.iter().map(std::borrow::Cow::as_ref).collect();
+    let refs_b: Vec<&str> = aliases_b.iter().map(std::borrow::Cow::as_ref).collect();
+    alias_best_match_slices(&refs_a, &refs_b)
+}
+
+#[inline]
+fn split_sep_stack<'a, 'b>(
+    s: &'a str,
+    sep: &str,
+    stack: &'b mut [&'a str; 24],
+    heap: &'b mut Vec<&'a str>,
+) -> &'b [&'a str] {
+    let mut n = 0usize;
+    for part in s.split(sep) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if n < stack.len() {
+            stack[n] = trimmed;
+            n += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(48);
+                heap.extend_from_slice(stack);
+            }
+            heap.push(trimmed);
+        }
+    }
+    if heap.is_empty() { &stack[..n] } else { heap.as_slice() }
+}
+
+#[allow(clippy::similar_names)]
+fn alias_best_match_slices(aliases_a: &[&str], aliases_b: &[&str]) -> f64 {
     if aliases_a.is_empty() || aliases_b.is_empty() {
         return 0.0;
     }
-    let mut best = 0.0f64;
-    for ua in &aliases_a {
-        for ub in &aliases_b {
+    // Pass 1: O(|A|*|B|) exact-match short-circuit before any fuzzy work.
+    for &ua in aliases_a {
+        for &ub in aliases_b {
             if ua == ub {
                 return 1.0;
             }
-            let s = jaro_winkler(ua, ub).max(monge_elkan(ua, ub));
+        }
+    }
+
+    // Precompute ASCII char bitmasks and flat token arrays ONCE per alias (instead of |A|*|B| splits).
+    let na = aliases_a.len();
+    let nb = aliases_b.len();
+    let mut masks_a_stack = [None; 24];
+    let mut masks_b_stack = [None; 24];
+    let mut masks_a_heap = Vec::new();
+    let mut masks_b_heap = Vec::new();
+    let masks_a: &mut [Option<u64>] = if na <= 24 {
+        &mut masks_a_stack[..na]
+    } else {
+        masks_a_heap.resize(na, None);
+        masks_a_heap.as_mut_slice()
+    };
+    let masks_b: &mut [Option<u64>] = if nb <= 24 {
+        &mut masks_b_stack[..nb]
+    } else {
+        masks_b_heap.resize(nb, None);
+        masks_b_heap.as_mut_slice()
+    };
+    for (slot, &ua) in masks_a.iter_mut().zip(aliases_a.iter()) {
+        *slot = ascii_char_mask(ua);
+    }
+    for (slot, &ub) in masks_b.iter_mut().zip(aliases_b.iter()) {
+        *slot = ascii_char_mask(ub);
+    }
+
+    let mut toks_a_stack = [""; 64];
+    let mut toks_a_heap = Vec::new();
+    let mut toks_a_len = 0usize;
+    let mut off_a_stack = [0usize; 25];
+    let mut off_a_heap = Vec::new();
+    let off_a: &mut [usize] = if na <= 24 {
+        &mut off_a_stack[..=na]
+    } else {
+        off_a_heap.resize(na + 1, 0);
+        off_a_heap.as_mut_slice()
+    };
+    for (i, &ua) in aliases_a.iter().enumerate() {
+        for tok in ua.split_whitespace() {
+            if toks_a_heap.is_empty() && toks_a_len < toks_a_stack.len() {
+                toks_a_stack[toks_a_len] = tok;
+                toks_a_len += 1;
+            } else {
+                if toks_a_heap.is_empty() {
+                    toks_a_heap.reserve(128);
+                    toks_a_heap.extend_from_slice(&toks_a_stack[..toks_a_len]);
+                }
+                toks_a_heap.push(tok);
+                toks_a_len += 1;
+            }
+        }
+        off_a[i + 1] = toks_a_len;
+    }
+    let toks_a: &[&str] = if toks_a_heap.is_empty() { &toks_a_stack[..toks_a_len] } else { &toks_a_heap };
+
+    let mut toks_b_stack = [""; 64];
+    let mut toks_b_heap = Vec::new();
+    let mut toks_b_len = 0usize;
+    let mut off_b_stack = [0usize; 25];
+    let mut off_b_heap = Vec::new();
+    let off_b: &mut [usize] = if nb <= 24 {
+        &mut off_b_stack[..=nb]
+    } else {
+        off_b_heap.resize(nb + 1, 0);
+        off_b_heap.as_mut_slice()
+    };
+    for (j, &ub) in aliases_b.iter().enumerate() {
+        for tok in ub.split_whitespace() {
+            if toks_b_heap.is_empty() && toks_b_len < toks_b_stack.len() {
+                toks_b_stack[toks_b_len] = tok;
+                toks_b_len += 1;
+            } else {
+                if toks_b_heap.is_empty() {
+                    toks_b_heap.reserve(128);
+                    toks_b_heap.extend_from_slice(&toks_b_stack[..toks_b_len]);
+                }
+                toks_b_heap.push(tok);
+                toks_b_len += 1;
+            }
+        }
+        off_b[j + 1] = toks_b_len;
+    }
+    let toks_b: &[&str] = if toks_b_heap.is_empty() { &toks_b_stack[..toks_b_len] } else { &toks_b_heap };
+
+    let mut best = 0.0f64;
+    for (i, &ua) in aliases_a.iter().enumerate() {
+        let ma = masks_a[i];
+        let ta = &toks_a[off_a[i]..off_a[i + 1]];
+        let single_a = ta.len() == 1 && ta[0].len() == ua.len();
+        for (j, &ub) in aliases_b.iter().enumerate() {
+            if let (Some(xa), Some(xb)) = (ma, masks_b[j])
+                && (xa & xb) == 0
+            {
+                continue;
+            }
+            let tb = &toks_b[off_b[j]..off_b[j + 1]];
+            let s = if single_a && tb.len() == 1 && tb[0].len() == ub.len() {
+                token_soft_sim(ua, ub)
+            } else {
+                let me = monge_elkan_tokens(ta, tb);
+                let jw = jaro_winkler(ua, ub);
+                me.max(jw)
+            };
             if s > best {
                 best = s;
+                if best >= 0.9999 {
+                    return best;
+                }
             }
         }
     }
     best
 }
 
-fn split_aliases<'a>(raw: &'a str, sep: &str) -> Vec<&'a str> {
+fn split_aliases<'a>(raw: &'a str, sep: &str) -> Vec<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
+    if trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return arr
+            .into_iter()
+            .filter_map(|s| {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(Cow::Owned(t.to_string())) }
+            })
+            .collect();
+    }
     let sep = if sep.is_empty() { "|" } else { sep };
-    trimmed.split(sep).map(str::trim).filter(|s| !s.is_empty()).collect()
+    trimmed.split(sep).map(str::trim).filter(|s| !s.is_empty()).map(Cow::Borrowed).collect()
 }
 
 /// Parse a numeric string handling both English thousands separators (`"1,500"`, `"1,234.56"`)
@@ -639,6 +860,9 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
     let mut parts = s.split([',', ';', ' ']).filter(|p| !p.is_empty());
     let lat: f64 = parts.next()?.parse().ok()?;
     let lon: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) { Some((lat, lon)) } else { None }
 }
 
@@ -749,5 +973,11 @@ mod tests {
         assert!((jaccard_tokens(&many_toks_a, &many_toks_b) - (38.0 / 40.0)).abs() < 1e-9);
         assert!(monge_elkan(&many_toks_a, &many_toks_b) > 0.95);
         assert!(cosine_trigrams("нұрлан ахметов", "нурлан ахметов") > 0.5);
+
+        // Numeric tokens must NOT false-match as initials in monge_elkan, JSON aliases work directly,
+        // and trailing garbage in lat/lon is rejected.
+        assert!(monge_elkan("model 2", "model 256") < 0.85);
+        assert!((alias_best_match(r#"["alpha","beta"]"#, r#"["gamma","beta"]"#, "|") - 1.0).abs() < 1e-12);
+        assert_eq!(geo_haversine_km("51.1, 71.4, garbage", "51.1, 71.4"), None);
     }
 }

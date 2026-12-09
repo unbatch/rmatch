@@ -57,7 +57,7 @@ fn build_valid_iin_bitset(col: &StringColumn) -> Vec<u64> {
     let mut bits = vec![0u64; n.div_ceil(64)];
     for r in 0..n {
         let v = col.get(r);
-        if v.len() == 12 && validate_iin_bin(v).is_some() {
+        if !v.is_empty() && validate_iin_bin(v).is_some() {
             set_bit(&mut bits, r);
         }
     }
@@ -520,7 +520,19 @@ pub fn evaluate_comparison_ext(
         if !va || !vb {
             return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None };
         }
-        if a == b {
+        let same = if a.len() == 12
+            && b.len() == 12
+            && a.bytes().all(|x| x.is_ascii_digit())
+            && b.bytes().all(|x| x.is_ascii_digit())
+        {
+            a == b
+        } else {
+            match (validate_iin_bin(a), validate_iin_bin(b)) {
+                (Some(ia), Some(ib)) => ia.normalized == ib.normalized,
+                _ => return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None },
+            }
+        };
+        if same {
             return pick_sim_level(&rule.levels, 1.0);
         }
         if rule.cannot_link_on_mismatch {
@@ -1062,6 +1074,8 @@ pub fn json_value_to_record_map(val: &serde_json::Value) -> Result<HashMap<Strin
         let s = match v {
             serde_json::Value::Null => String::new(),
             serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(arr) if arr.is_empty() => String::new(),
+            serde_json::Value::Object(obj) if obj.is_empty() => String::new(),
             other => other.to_string(),
         };
         map.insert(k.clone(), s);
@@ -1259,22 +1273,51 @@ pub fn train_em_with_norm(
     let sampled =
         sample_u_probabilities(table, &model, norm_cols, target_samples, cfg.seed, &mut u_counts, &mut u_totals);
 
-    // Semi-supervised anchoring: labeled non-matches directly reinforce u-counts, and labeled matches
-    // accumulate direct m-counts to stabilize EM when blocking or class skew is severe.
-    let mut sup_m_counts: Vec<Vec<f64>> = model.comparisons.iter().map(|c| vec![0.0; c.levels.len()]).collect();
-    let mut sup_m_totals = vec![0.0f64; n_comp];
-    let label_w = if cfg.labeled_weight.is_finite() && cfg.labeled_weight > 0.0 { cfg.labeled_weight } else { 1.0 };
-    let mut labeled_neg_count = 0usize;
-    let mut labeled_pos_count = 0usize;
+    // Semi-supervised anchoring: split valid labeled pairs into an 80/20 deterministic stratified
+    // train/validation split when >= 5 positives and >= 5 negatives are available so validation_f1
+    // and threshold calibration avoid in-sample leakage.
+    let mut valid_pos: Vec<(RecordId, RecordId)> = Vec::new();
+    let mut valid_neg: Vec<(RecordId, RecordId)> = Vec::new();
     for &(la, lb, is_match) in &cfg.labeled_pairs {
         if la == lb || la.as_usize() >= n || lb.as_usize() >= n {
             continue;
         }
         if is_match {
-            labeled_pos_count += 1;
+            valid_pos.push((la, lb));
         } else {
-            labeled_neg_count += 1;
+            valid_neg.push((la, lb));
         }
+    }
+    let use_holdout = valid_pos.len() >= 5 && valid_neg.len() >= 5;
+    let mut train_labeled: Vec<(RecordId, RecordId, bool)> = Vec::with_capacity(valid_pos.len() + valid_neg.len());
+    let mut val_labeled: Vec<(RecordId, RecordId, bool)> = Vec::new();
+    for (idx, &(a, b)) in valid_pos.iter().enumerate() {
+        if use_holdout && idx % 5 == 0 {
+            val_labeled.push((a, b, true));
+        } else {
+            train_labeled.push((a, b, true));
+            if !use_holdout {
+                val_labeled.push((a, b, true));
+            }
+        }
+    }
+    for (idx, &(a, b)) in valid_neg.iter().enumerate() {
+        if use_holdout && idx % 5 == 0 {
+            val_labeled.push((a, b, false));
+        } else {
+            train_labeled.push((a, b, false));
+            if !use_holdout {
+                val_labeled.push((a, b, false));
+            }
+        }
+    }
+
+    let mut sup_m_counts: Vec<Vec<f64>> = model.comparisons.iter().map(|c| vec![0.0; c.levels.len()]).collect();
+    let mut sup_m_totals = vec![0.0f64; n_comp];
+    let label_w = if cfg.labeled_weight.is_finite() && cfg.labeled_weight > 0.0 { cfg.labeled_weight } else { 1.0 };
+    let labeled_pos_count = valid_pos.len();
+    let labeled_neg_count = valid_neg.len();
+    for &(la, lb, is_match) in &train_labeled {
         for (c_idx, rule) in model.comparisons.iter().enumerate() {
             let ev = evaluate_comparison_ext(
                 rule,
@@ -1415,6 +1458,20 @@ pub fn train_em_with_norm(
 
         for iter in 0..cfg.max_iters {
             iters = iter + 1;
+            // Precompute log2(m / u) table once per iteration instead of calling log2() per pair.
+            let bf_table: Vec<Vec<f64>> = (0..n_comp)
+                .map(|c_idx| {
+                    if fixed[c_idx] {
+                        Vec::new()
+                    } else {
+                        pass_m[c_idx]
+                            .iter()
+                            .zip(pass_u[c_idx].iter())
+                            .map(|(&m, &u)| (m.clamp(1e-9, 1.0 - 1e-9) / u.clamp(1e-9, 1.0 - 1e-9)).log2())
+                            .collect()
+                    }
+                })
+                .collect();
             // Conditional E-step: exclude blocked columns (`fixed[c_idx]`) because `pass_lambda`
             // already represents P(match | blocking_rule).
             let mut match_mass = 0.0_f64;
@@ -1432,9 +1489,7 @@ pub fn train_em_with_norm(
                     }
                     let lv = gamma_mat[base + c_idx];
                     if lv != u8::MAX {
-                        let m = pass_m[c_idx][lv as usize].clamp(1e-9, 1.0 - 1e-9);
-                        let u = pass_u[c_idx][lv as usize].clamp(1e-9, 1.0 - 1e-9);
-                        log_odds += (m / u).log2();
+                        log_odds += bf_table[c_idx][lv as usize];
                     }
                 }
                 let g = log2_odds_to_prob(log_odds);
@@ -1513,8 +1568,8 @@ pub fn train_em_with_norm(
         if sup_tot > 0.0 {
             let k = rule.levels.len() as f64;
             let sup_denom = sup_tot + 0.1 * k;
-            // Weight supervised match estimates strongly so small labeled anchor sets visibly calibrate m
-            let sup_weight = (sup_tot * 4.0).max(m_weight_sum[c_idx] * 0.5).max(sup_tot);
+            // Respect configured `labeled_weight` directly (`sup_tot = sum(labeled_weight)`).
+            let sup_weight = sup_tot;
             for lv_idx in 0..rule.levels.len() {
                 let sup_p = ((sup_m_counts[c_idx][lv_idx] + 0.1) / sup_denom).clamp(1e-6, 1.0 - 1e-6);
                 m_accum[c_idx][lv_idx] += sup_p * sup_weight;
@@ -1536,17 +1591,14 @@ pub fn train_em_with_norm(
         model.prior_lambda = (est_matches / max_possible as f64).clamp(1e-11, 0.25);
     }
 
-    // Optional threshold calibration on labeled validation pairs
+    // Optional threshold calibration on held-out labeled validation pairs
     let mut validation_f1 = None;
     let mut calibrated_threshold = None;
-    if labeled_pos_count > 0 && labeled_neg_count > 0 {
+    if labeled_pos_count > 0 && labeled_neg_count > 0 && !val_labeled.is_empty() {
         let tf_table = TfTable::build(norm_cols, &model);
         let scorer = CompiledScorer::compile(&model);
-        let mut scored_labels: Vec<(f64, bool)> = Vec::with_capacity(cfg.labeled_pairs.len());
-        for &(la, lb, is_match) in &cfg.labeled_pairs {
-            if la == lb || la.as_usize() >= n || lb.as_usize() >= n {
-                continue;
-            }
+        let mut scored_labels: Vec<(f64, bool)> = Vec::with_capacity(val_labeled.len());
+        for &(la, lb, is_match) in &val_labeled {
             let sp = scorer.score_pair(&model, norm_cols, &tf_table, la, lb);
             scored_labels.push((if sp.vetoed { 0.0 } else { f64::from(sp.probability) }, is_match));
         }
@@ -1620,10 +1672,73 @@ fn sample_u_probabilities(
     u_counts: &mut [Vec<f64>],
     u_totals: &mut [f64],
 ) -> usize {
+    struct LinkSampler {
+        buckets: Vec<Vec<u32>>,
+        strata_cum: Vec<u64>,
+        strata_pairs: Vec<(usize, usize)>,
+        total_weight: u64,
+    }
     let n = table.len();
     if target_samples == 0 || n < 2 {
         return 0;
     }
+
+    // For LinkOnly mode, pre-group records by SourceId and build weighted cross-source pair strata
+    // so severely imbalanced sources (e.g. 100 vs 10M rows) still reach `target_samples` in O(1)/draw.
+    let link_sampler = if model.link_mode == LinkMode::LinkOnly {
+        let mut by_src: FastMap<u16, Vec<u32>> = FastMap::default();
+        for (i, &sid) in table.source_ids().iter().enumerate() {
+            by_src.entry(sid.0).or_default().push(i as u32);
+        }
+        let mut sids: Vec<u16> = by_src.keys().copied().collect();
+        sids.sort_unstable();
+        let buckets: Vec<Vec<u32>> = sids.into_iter().map(|s| by_src.remove(&s).unwrap()).collect();
+        if buckets.len() < 2 {
+            return 0;
+        }
+        let mut strata_cum = Vec::new();
+        let mut strata_pairs = Vec::new();
+        let mut acc = 0u64;
+        for i in 0..buckets.len() {
+            for j in (i + 1)..buckets.len() {
+                let w = (buckets[i].len() as u64).saturating_mul(buckets[j].len() as u64);
+                if w > 0 {
+                    acc = acc.saturating_add(w);
+                    strata_cum.push(acc);
+                    strata_pairs.push((i, j));
+                }
+            }
+        }
+        if acc == 0 {
+            return 0;
+        }
+        Some(LinkSampler { buckets, strata_cum, strata_pairs, total_weight: acc })
+    } else {
+        None
+    };
+
+    let draw_pair = |rng: &mut u64| -> Option<(RecordId, RecordId)> {
+        if let Some(ref ls) = link_sampler {
+            *rng = splitmix64(*rng);
+            let pick = *rng % ls.total_weight;
+            let s_idx = ls.strata_cum.partition_point(|&c| c <= pick).min(ls.strata_pairs.len() - 1);
+            let (bi, bj) = ls.strata_pairs[s_idx];
+            *rng = splitmix64(*rng);
+            let a = ls.buckets[bi][(*rng as usize) % ls.buckets[bi].len()];
+            *rng = splitmix64(*rng);
+            let b = ls.buckets[bj][(*rng as usize) % ls.buckets[bj].len()];
+            Some((RecordId(a), RecordId(b)))
+        } else {
+            *rng = splitmix64(*rng);
+            let a = (*rng as usize) % n;
+            *rng = splitmix64(*rng);
+            let mut b = (*rng as usize) % (n - 1);
+            if b >= a {
+                b += 1;
+            }
+            Some((RecordId(a as u32), RecordId(b as u32)))
+        }
+    };
 
     #[cfg(not(target_family = "wasm"))]
     if target_samples >= 16_384 {
@@ -1631,6 +1746,7 @@ fn sample_u_probabilities(
         let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(16);
         if threads > 1 {
             let per_thread = target_samples.div_ceil(threads);
+            let draw_ref = &draw_pair;
             let partials: Vec<(usize, Vec<Vec<f64>>, Vec<f64>)> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(threads);
                 for t in 0..threads {
@@ -1645,22 +1761,10 @@ fn sample_u_probabilities(
                         let mut lt = vec![0.0f64; n_comp];
                         let mut rng = t_seed;
                         let mut sampled = 0usize;
-                        let mut attempts = 0usize;
-                        let max_attempts = t_target.saturating_mul(4).max(100);
-                        while sampled < t_target && attempts < max_attempts {
-                            attempts += 1;
-                            rng = splitmix64(rng);
-                            let a = (rng as usize) % n;
-                            rng = splitmix64(rng);
-                            let b = (rng as usize) % n;
-                            if a == b {
-                                continue;
-                            }
-                            let ra = RecordId(a as u32);
-                            let rb = RecordId(b as u32);
-                            if model.link_mode == LinkMode::LinkOnly && table.source_id(ra) == table.source_id(rb) {
-                                continue;
-                            }
+                        for _ in 0..t_target {
+                            let Some((ra, rb)) = draw_ref(&mut rng) else {
+                                break;
+                            };
                             sampled += 1;
                             for (c_idx, rule) in model.comparisons.iter().enumerate() {
                                 let ev = evaluate_comparison_ext(
@@ -1699,22 +1803,10 @@ fn sample_u_probabilities(
 
     let mut rng = seed;
     let mut sampled = 0usize;
-    let mut attempts = 0usize;
-    let max_attempts = target_samples.saturating_mul(4).max(100);
-    while sampled < target_samples && attempts < max_attempts {
-        attempts += 1;
-        rng = splitmix64(rng);
-        let a = (rng as usize) % n;
-        rng = splitmix64(rng);
-        let b = (rng as usize) % n;
-        if a == b {
-            continue;
-        }
-        let ra = RecordId(a as u32);
-        let rb = RecordId(b as u32);
-        if model.link_mode == LinkMode::LinkOnly && table.source_id(ra) == table.source_id(rb) {
-            continue;
-        }
+    for _ in 0..target_samples {
+        let Some((ra, rb)) = draw_pair(&mut rng) else {
+            break;
+        };
         sampled += 1;
         for (c_idx, rule) in model.comparisons.iter().enumerate() {
             let ev = evaluate_comparison_ext(
