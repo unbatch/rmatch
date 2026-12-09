@@ -1,0 +1,42 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rmatch-py"
+version = "0.1.0"
+description = "High-performance Rust Entity Resolution engine with zero-copy Arrow interop for PyArrow, Polars, and DuckDB"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+keywords = ["entity-resolution", "record-linkage", "fellegi-sunter", "arrow", "polars", "duckdb"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://github.com/unbatch/rmatch"
+Repository = "https://github.com/unbatch/rmatch"
+Documentation = "https://github.com/unbatch/rmatch/tree/main/docs"
+Changelog = "https://github.com/unbatch/rmatch/blob/main/CHANGELOG.md"
+Issues = "https://github.com/unbatch/rmatch/issues"
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=14.0"]
+polars = ["polars>=1.0"]
+duckdb = ["duckdb>=1.0"]
+dev = ["pytest>=8.0", "pyarrow>=14.0", "duckdb>=1.0"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "rmatch._rmatch"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]

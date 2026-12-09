@@ -1,0 +1,43 @@
+[package]
+name = "rmatch-service"
+description = "Read-only real-time HTTP/1.1 entity matching daemon (rmatchd), native MCP server (POST /mcp and rmatch-mcp), and embedded Waterfall/Cluster Explorer Web UI over RMATCH01"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["entity-resolution", "http", "mcp", "mmap", "fellegi-sunter"]
+categories = ["web-programming::http-server", "algorithms", "database-implementations"]
+
+[lib]
+name = "rmatch_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rmatchd"
+path = "src/bin/rmatchd.rs"
+
+[[bin]]
+name = "rmatch-mcp"
+path = "src/bin/rmatch-mcp.rs"
+
+[dependencies]
+rmatch-core = { workspace = true, features = ["mmap"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tokio = { version = "1.45", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "sync",
+    "macros",
+] }
+
+[dev-dependencies]
+tokio = { version = "1.45", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+
+[lints]
+workspace = true

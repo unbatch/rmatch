@@ -1,0 +1,21 @@
+[package]
+name = "rmatch-io"
+description = "Parquet, Arrow, CSV, TSV, and JSONL columnar ingest and export for rmatch-core"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rmatch-core = { workspace = true, features = ["mmap"] }
+serde_json = { workspace = true }
+parquet = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+
+[lints]
+workspace = true

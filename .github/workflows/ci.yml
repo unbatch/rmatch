@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path crates/rmatch-py/Cargo.toml -- --check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+
+  deny:
+    name: Supply Chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: crates/rmatch-py/Cargo.toml
+
+  lint-release-meta:
+    name: Release Metadata & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Python syntax & release metadata check
+        run: |
+          python3 -m py_compile scripts/release_meta.py
+          VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          python3 scripts/release_meta.py --tag "v${VERSION}" --verify
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: |
+            . -> target
+            crates/rmatch-py -> target
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rmatch-core --no-default-features --all-targets -- -D warnings
+      - env:
+          PYO3_NO_PYTHON: "1"
+        run: cargo clippy --manifest-path crates/rmatch-py/Cargo.toml --locked --features pyo3/extension-module --all-targets -- -D warnings
+
+  test-workspace:
+    name: Test Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p rmatch-core --no-default-features
+      - if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo package --locked --no-verify -p rmatch-core -p rmatch-io -p rmatch-cli -p rmatch-service -p rmatch-ffi -p rmatch-wasm
+
+  test-wasm:
+    name: Build & Test WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p rmatch-wasm
+      - run: cargo test --locked -p rmatch-wasm
+
+  test-go:
+    name: Test Go SDK (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            ffi_lib: target/release/librmatch_ffi.so
+            cli_bin: target/release/rmatch
+            cgo: "1"
+          - os: macos-latest
+            ffi_lib: target/release/librmatch_ffi.dylib
+            cli_bin: target/release/rmatch
+            cgo: "1"
+          - os: windows-latest
+            ffi_lib: target/release/rmatch_ffi.dll
+            cli_bin: target/release/rmatch.exe
+            cgo: "0"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: cargo build --locked --release -p rmatch-ffi -p rmatch-cli
+      - name: Build fixture RMATCH01 index
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/rmatch_ci"
+          "./${{ matrix.cli_bin }}" build-index \
+            --input examples/entities_crm.csv \
+            --model examples/model_kz_entities.toml \
+            --out "${RUNNER_TEMP}/rmatch_ci/entities.rmatch" \
+            --dataset ci_fixture
+      - name: Run Go SDK vet
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: ${{ matrix.cgo }}
+        run: go vet ./...
+      - name: Verify Unix CGO_ENABLED=0 stub compiles
+        if: matrix.os != 'windows-latest'
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+      - name: Run Go SDK tests
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: ${{ matrix.cgo }}
+          RMATCH_FFI_LIB: ${{ github.workspace }}/${{ matrix.ffi_lib }}
+          RMATCH_TEST_INDEX: ${{ runner.temp }}/rmatch_ci/entities.rmatch
+        run: go test -v ./...
+
+  test-python:
+    name: Test Python Bindings (PyO3 + Arrow)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: |
+            . -> target
+            crates/rmatch-py -> target
+      - name: Create virtualenv & install Python test dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip 'maturin>=1.7,<2.0' pytest pyarrow duckdb
+      - name: Build extension & run pytest
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+        run: |
+          .venv/bin/maturin develop --manifest-path crates/rmatch-py/Cargo.toml --locked
+          cd crates/rmatch-py
+          ../../.venv/bin/python -m pytest -v
+
+  docker-smoke:
+    name: Docker Build Smoke
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: rmatch:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify container binaries
+        run: |
+          docker run --rm rmatch:ci --version
+          docker run --rm --entrypoint rmatch rmatch:ci --version
+          docker run --rm --entrypoint rmatch-mcp rmatch:ci --version

@@ -1,0 +1,98 @@
+name = "kz_entities_v1"
+link_mode = "dedupe"
+id_column = "id"
+display_column = "name"
+prior_lambda = 0.002
+match_threshold = 0.85
+review_threshold = 0.50
+anti_chaining = true
+anti_chaining_cut_threshold = 0.65
+rgraph_attribute_columns = ["iin_bin", "phone"]
+
+[[blocking]]
+kind = "equi"
+name = "exact_iin_bin"
+max_block_size = 200
+fields = [{ column = "iin_bin", normalizer = "iin_bin" }]
+
+[[blocking]]
+kind = "equi"
+name = "phone_last7"
+max_block_size = 200
+fields = [{ column = "phone", normalizer = "phone", suffix_len = 7 }]
+
+[[blocking]]
+kind = "equi"
+name = "phonetic_name"
+max_block_size = 500
+fields = [{ column = "name", normalizer = "phonetic", prefix_len = 6 }]
+
+[[blocking]]
+kind = "minhash_lsh"
+name = "lsh_opf_name"
+column = "name"
+normalizer = "opf_strip"
+num_hashes = 32
+bands = 8
+shingle_k = 3
+max_block_size = 500
+
+[[comparisons]]
+name = "iin_bin"
+column = "iin_bin"
+normalizer = "iin_bin"
+comparator = "iin_bin"
+cannot_link_on_mismatch = true
+levels = [
+    { label = "exact_valid_iin_bin", threshold = 1.0, m = 0.96, u = 0.00005 },
+    { label = "else", m = 0.04, u = 0.99995 },
+]
+
+[[comparisons]]
+name = "name"
+column = "name"
+normalizer = "opf_strip"
+comparator = "jaro_winkler"
+levels = [
+    { label = "exact", threshold = 0.999, m = 0.68, u = 0.001, tf_adjustment = true, tf_weight = 0.85 },
+    { label = "high_jw", threshold = 0.88, m = 0.22, u = 0.006 },
+    { label = "med_jw", threshold = 0.75, m = 0.07, u = 0.03 },
+    { label = "else", m = 0.03, u = 0.963 },
+]
+
+[[comparisons]]
+name = "dob"
+column = "dob"
+normalizer = "date"
+comparator = "date_tolerance_days"
+levels = [
+    { label = "exact_date", threshold = 0.0, m = 0.88, u = 0.002 },
+    { label = "within_31d", threshold = 31.0, m = 0.07, u = 0.015 },
+    { label = "else", m = 0.05, u = 0.983 },
+]
+
+[[comparisons]]
+name = "phone"
+column = "phone"
+normalizer = "phone"
+comparator = "exact"
+levels = [
+    { label = "exact_phone", threshold = 1.0, m = 0.80, u = 0.0005, tf_adjustment = true, tf_weight = 0.8 },
+    { label = "else", m = 0.20, u = 0.9995 },
+]
+
+[[comparisons]]
+name = "city"
+column = "city"
+normalizer = "kz_ru_lat"
+comparator = "exact"
+levels = [
+    { label = "exact_city", threshold = 1.0, m = 0.78, u = 0.12, tf_adjustment = true, tf_weight = 0.5 },
+    { label = "else", m = 0.22, u = 0.88 },
+]
+
+[survivorship.name]
+strategy = "longest"
+
+[survivorship.city]
+strategy = "most_frequent"

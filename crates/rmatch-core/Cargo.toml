@@ -1,0 +1,24 @@
+[package]
+name = "rmatch-core"
+description = "Bounded-RAM Fellegi-Sunter entity resolution kernel with KZ/RU/Lat normalization, external-memory blocking, anti-chaining clustering, RMATCH01 mmap index, and native RGRAPH01 export"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["mmap"]
+mmap = ["dep:memmap2"]
+
+[dependencies]
+memmap2 = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

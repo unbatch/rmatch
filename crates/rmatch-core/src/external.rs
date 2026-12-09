@@ -1,0 +1,2894 @@
+//! Billion-row disk-backed external-memory Entity Resolution pipeline (`--external`).
+//!
+//! Designed to resolve 100M–1B+ records on a single bounded-RAM host (e.g. 16–64 GiB RAM) with
+//! zero full-table heap allocations:
+//! - [`ExternalRecordStore`]: mmap'd flat columnar temp files (raw columns, pre-normalized
+//!   comparison columns, 1-bit `valid_iin` bitsets, record keys, source IDs) with `MADV_RANDOM`.
+//! - Billion-row-safe canonical pass deduplication: recomputes prior `Equi` / `MinHashLsh` keys
+//!   on-the-fly from mmap'd columns (storing only the tiny set of skewed keys), and uses a
+//!   file-backed demand-paged `u32` rank mmap for prior `SortedNeighborhood` passes.
+//! - Adaptive hash-partitioned spill (up to 1024 partitions with bounded 128 open FDs) + external
+//!   k-way merge-sort for `SortedNeighborhood` + bounded-RAM multi-threaded partition scoring.
+//! - Disk-backed `ExternalScoredPairs` stream (20 bytes/pair) + file-backed Afforest WCC (`4*N`
+//!   mmap'd parent array) + parallel local Anti-Chaining Correlation Clustering.
+//! - Streaming Golden Record survivorship & true streaming `RMATCH01` writer (zero giant `Vec<u8>`).
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use memmap2::{Mmap, MmapMut};
+
+use crate::blocking::{
+    BlockingStats, PassBlockStats, SpillPartitions, choose_partition_count, minhash_band_hashes, read_snm_entry,
+    reduce_snm_runs, slice_key_part, strip_stop_tokens,
+};
+use crate::cluster::{
+    ClusterConfig, ClusterSummary, GoldenRecord, compute_refined_cluster_confidences, refine_multi_components,
+};
+use crate::hash::{FNV1A_64_OFFSET, FastMap, FastSet, fnv1a_64, fnv1a_64_update};
+use crate::index::{
+    BLOCK_FENCE_STRIDE, IndexMetadata, ModelSectionPayload, SectionKind, StreamingRmatchWriter,
+    encode_empty_legacy_tf_header,
+};
+use crate::model::{BlockingField, BlockingRule, ComparatorKind, LinkMode, ModelSpec, SurvivorshipStrategy};
+use crate::normalize::{NormalizeMode, normalize_value_cow, validate_iin_bin};
+use crate::region::{Pod, Region};
+use crate::scoring::{
+    CompiledScorer, ScoredPair, SwapColRef, TfColRef, compute_tf_adjustment_log2_ref, evaluate_comparison_ext,
+    log2_odds_to_prob,
+};
+use crate::storage::{ClusterId, RecordId, SourceId};
+
+static EXT_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary work directory guard. Always place as the LAST field of structs holding `Mmap`s
+/// into this directory so all mappings close before `remove_dir_all` runs (critical on Windows).
+#[derive(Debug)]
+pub struct TempWorkDir {
+    pub path: PathBuf,
+}
+
+impl TempWorkDir {
+    pub fn create(prefix: &str, base_dir: Option<&Path>) -> io::Result<Arc<Self>> {
+        let seq = EXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = base_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let path = root.join(format!("rmatch_{prefix}_{}_{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Arc::new(Self { path }))
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct DiskStringColumnWriter {
+    blob_path: PathBuf,
+    off_path: PathBuf,
+    blob: BufWriter<File>,
+    off: BufWriter<File>,
+    byte_pos: u64,
+    len: usize,
+}
+
+impl DiskStringColumnWriter {
+    fn create(dir: &Path, stem: &str) -> io::Result<Self> {
+        let blob_path = dir.join(format!("{stem}.blob"));
+        let off_path = dir.join(format!("{stem}.off"));
+        let blob = BufWriter::with_capacity(64 * 1024, File::create(&blob_path)?);
+        let mut off = BufWriter::with_capacity(64 * 1024, File::create(&off_path)?);
+        off.write_all(&0u64.to_le_bytes())?;
+        Ok(Self { blob_path, off_path, blob, off, byte_pos: 0, len: 0 })
+    }
+
+    #[inline]
+    fn push(&mut self, value: &str) -> io::Result<()> {
+        let trimmed = value.trim();
+        self.push_raw(trimmed)
+    }
+
+    #[inline]
+    fn push_raw(&mut self, value: &str) -> io::Result<()> {
+        if !value.is_empty() {
+            self.blob.write_all(value.as_bytes())?;
+            self.byte_pos += value.len() as u64;
+        }
+        self.off.write_all(&self.byte_pos.to_le_bytes())?;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_empty(&mut self) -> io::Result<()> {
+        self.off.write_all(&self.byte_pos.to_le_bytes())?;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<DiskStringColumn> {
+        self.blob.flush()?;
+        self.off.flush()?;
+        drop(self.blob);
+        drop(self.off);
+        DiskStringColumn::open(self.blob_path, self.off_path, self.len, self.byte_pos)
+    }
+}
+
+/// Read-only mmap'd flat UTF-8 string column on disk (`blob` + `u64` offsets, `MADV_RANDOM`).
+#[derive(Debug)]
+pub struct DiskStringColumn {
+    blob: Region<u8>,
+    off: Region<u64>,
+    blob_path: PathBuf,
+    off_path: PathBuf,
+    len: usize,
+    byte_len: u64,
+}
+
+impl DiskStringColumn {
+    fn open(blob_path: PathBuf, off_path: PathBuf, len: usize, byte_len: u64) -> io::Result<Self> {
+        let blob = map_region_file::<u8>(&blob_path, byte_len as usize)?;
+        let off = map_region_file::<u64>(&off_path, len + 1)?;
+        blob.advise_random();
+        off.advise_random();
+        Ok(Self { blob, off, blob_path, off_path, len, byte_len })
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn get(&self, idx: usize) -> &str {
+        let s = self.off[idx] as usize;
+        let e = self.off[idx + 1] as usize;
+        // SAFETY: only valid UTF-8 `&str` bytes were written by `DiskStringColumnWriter`.
+        unsafe { std::str::from_utf8_unchecked(&self.blob[s..e]) }
+    }
+
+    #[must_use]
+    pub fn blob_path(&self) -> &Path {
+        &self.blob_path
+    }
+
+    #[must_use]
+    pub fn off_path(&self) -> &Path {
+        &self.off_path
+    }
+}
+
+fn map_region_file<T: Pod>(path: &Path, elem_len: usize) -> io::Result<Region<T>> {
+    if elem_len == 0 {
+        return Ok(Region::empty());
+    }
+    let file = File::open(path)?;
+    // SAFETY: temp files written by `ExternalRecordStoreBuilder` are immutable once finalized.
+    let mmap = unsafe { Mmap::map(&file)? };
+    Region::from_mmap(Arc::new(mmap), 0, elem_len).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidData, format!("failed to map {} ({elem_len} elems)", path.display()))
+    })
+}
+
+/// Streaming disk-backed columnar record store builder (O(1) RAM regardless of row count).
+pub struct ExternalRecordStoreBuilder {
+    work_dir: Arc<TempWorkDir>,
+    column_names: Vec<String>,
+    col_lookup: HashMap<String, usize>,
+    source_names: Vec<String>,
+    comp_specs: Vec<(String, NormalizeMode, ComparatorKind, Option<usize>)>,
+    swap_refs: Vec<SwapColRef>,
+    extra_swap_specs: Vec<(String, NormalizeMode, Option<usize>)>,
+
+    record_keys: DiskStringColumnWriter,
+    source_ids_path: PathBuf,
+    source_ids: BufWriter<File>,
+    raw_cols: Vec<DiskStringColumnWriter>,
+    norm_cols: Vec<DiskStringColumnWriter>,
+    extra_swap_cols: Vec<DiskStringColumnWriter>,
+    /// 1-bit per record validity bitsets for `ComparatorKind::IinBin` comparisons (streamed in `u64` words).
+    valid_iin_paths: Vec<Option<PathBuf>>,
+    valid_iin_writers: Vec<Option<BufWriter<File>>>,
+    valid_iin_cur_words: Vec<u64>,
+    len: usize,
+}
+
+impl std::fmt::Debug for ExternalRecordStoreBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalRecordStoreBuilder")
+            .field("len", &self.len)
+            .field("columns", &self.column_names.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExternalRecordStoreBuilder {
+    /// Create a new streaming external-memory store for `column_names` and `model`.
+    pub fn create(column_names: Vec<String>, model: &ModelSpec, spill_dir: Option<&Path>) -> io::Result<Self> {
+        model.validate()?;
+        let work_dir = TempWorkDir::create("extstore", spill_dir)?;
+        let mut col_lookup = HashMap::with_capacity(column_names.len());
+        let mut raw_cols = Vec::with_capacity(column_names.len());
+        for (i, name) in column_names.iter().enumerate() {
+            col_lookup.insert(name.clone(), i);
+            raw_cols.push(DiskStringColumnWriter::create(&work_dir.path, &format!("raw_{i}"))?);
+        }
+
+        let record_keys = DiskStringColumnWriter::create(&work_dir.path, "record_keys")?;
+        let source_ids_path = work_dir.path.join("source_ids.bin");
+        let source_ids = BufWriter::with_capacity(64 * 1024, File::create(&source_ids_path)?);
+
+        let mut comp_specs = Vec::with_capacity(model.comparisons.len());
+        let mut norm_cols = Vec::with_capacity(model.comparisons.len());
+        let mut valid_iin_paths = Vec::with_capacity(model.comparisons.len());
+        let mut valid_iin_writers = Vec::with_capacity(model.comparisons.len());
+        let mut valid_iin_cur_words = Vec::with_capacity(model.comparisons.len());
+
+        for (c_idx, rule) in model.comparisons.iter().enumerate() {
+            let raw_ci = col_lookup.get(&rule.column).copied();
+            comp_specs.push((rule.column.clone(), rule.normalizer, rule.comparator, raw_ci));
+            norm_cols.push(DiskStringColumnWriter::create(&work_dir.path, &format!("norm_{c_idx}"))?);
+            if rule.comparator == ComparatorKind::IinBin {
+                let p = work_dir.path.join(format!("valid_iin_{c_idx}.bits"));
+                valid_iin_writers.push(Some(BufWriter::with_capacity(16 * 1024, File::create(&p)?)));
+                valid_iin_paths.push(Some(p));
+            } else {
+                valid_iin_writers.push(None);
+                valid_iin_paths.push(None);
+            }
+            valid_iin_cur_words.push(0u64);
+        }
+
+        let mut swap_refs = Vec::with_capacity(model.comparisons.len());
+        let mut extra_swap_specs: Vec<(String, NormalizeMode, Option<usize>)> = Vec::new();
+        let mut extra_swap_cols: Vec<DiskStringColumnWriter> = Vec::new();
+        for rule in &model.comparisons {
+            let Some(ref swap_col) = rule.swap_column else {
+                swap_refs.push(SwapColRef::None);
+                continue;
+            };
+            if let Some(pos) = comp_specs.iter().position(|(c, nm, _, _)| c == swap_col && *nm == rule.normalizer) {
+                swap_refs.push(SwapColRef::Comp(pos));
+            } else if let Some(pos) =
+                extra_swap_specs.iter().position(|(c, nm, _)| c == swap_col && *nm == rule.normalizer)
+            {
+                swap_refs.push(SwapColRef::Extra(pos));
+            } else {
+                let pos = extra_swap_cols.len();
+                let raw_ci = col_lookup.get(swap_col).copied();
+                extra_swap_specs.push((swap_col.clone(), rule.normalizer, raw_ci));
+                extra_swap_cols.push(DiskStringColumnWriter::create(&work_dir.path, &format!("swap_{pos}"))?);
+                swap_refs.push(SwapColRef::Extra(pos));
+            }
+        }
+
+        Ok(Self {
+            work_dir,
+            column_names,
+            col_lookup,
+            source_names: Vec::new(),
+            comp_specs,
+            swap_refs,
+            extra_swap_specs,
+            record_keys,
+            source_ids_path,
+            source_ids,
+            raw_cols,
+            norm_cols,
+            extra_swap_cols,
+            valid_iin_paths,
+            valid_iin_writers,
+            valid_iin_cur_words,
+            len: 0,
+        })
+    }
+
+    pub fn intern_source(&mut self, name: &str) -> SourceId {
+        if let Some(pos) = self.source_names.iter().position(|s| s == name) {
+            return SourceId(pos as u16);
+        }
+        let id = SourceId(self.source_names.len() as u16);
+        self.source_names.push(name.to_string());
+        id
+    }
+
+    #[must_use]
+    pub fn column_names(&self) -> &[String] {
+        &self.column_names
+    }
+
+    #[must_use]
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.col_lookup.get(name).copied()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Stream one row directly to disk (normalizes comparison & swap columns inline).
+    pub fn push_row(&mut self, key: &str, source: SourceId, values: &[&str]) -> io::Result<RecordId> {
+        if self.len >= u32::MAX as usize {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "record count exceeds u32::MAX - 1 (4.29B)"));
+        }
+        let id_u32 = self.len as u32;
+        let id = RecordId(id_u32);
+        if key.is_empty() {
+            let fallback = format!("rec_{id_u32}");
+            self.record_keys.push_raw(&fallback)?;
+        } else {
+            self.record_keys.push(key)?;
+        }
+        self.source_ids.write_all(&source.0.to_le_bytes())?;
+
+        for (ci, col) in self.raw_cols.iter_mut().enumerate() {
+            if let Some(&v) = values.get(ci) {
+                col.push(v)?;
+            } else {
+                col.push_empty()?;
+            }
+        }
+
+        let bit_pos = self.len & 63;
+        for (c_idx, &(_, norm_mode, comparator, raw_ci)) in self.comp_specs.iter().enumerate() {
+            let raw = raw_ci.and_then(|ci| values.get(ci).copied()).unwrap_or("");
+            if raw.is_empty() {
+                self.norm_cols[c_idx].push_empty()?;
+            } else {
+                let norm = normalize_value_cow(raw, norm_mode);
+                if comparator == ComparatorKind::IinBin && norm.len() == 12 && validate_iin_bin(&norm).is_some() {
+                    self.valid_iin_cur_words[c_idx] |= 1u64 << bit_pos;
+                }
+                self.norm_cols[c_idx].push_raw(&norm)?;
+            }
+            if bit_pos == 63
+                && let Some(ref mut w) = self.valid_iin_writers[c_idx]
+            {
+                w.write_all(&self.valid_iin_cur_words[c_idx].to_le_bytes())?;
+                self.valid_iin_cur_words[c_idx] = 0;
+            }
+        }
+
+        for (s_idx, &(_, norm_mode, raw_ci)) in self.extra_swap_specs.iter().enumerate() {
+            let raw = raw_ci.and_then(|ci| values.get(ci).copied()).unwrap_or("");
+            if raw.is_empty() {
+                self.extra_swap_cols[s_idx].push_empty()?;
+            } else {
+                let norm = normalize_value_cow(raw, norm_mode);
+                self.extra_swap_cols[s_idx].push_raw(&norm)?;
+            }
+        }
+
+        self.len += 1;
+        Ok(id)
+    }
+
+    /// Flush all buffered disk columns and return a read-only zero-copy mmap'd [`ExternalRecordStore`].
+    pub fn finish(mut self) -> io::Result<ExternalRecordStore> {
+        // Flush any partial 64-bit word for IIN validity bitsets
+        let n_words = self.len.div_ceil(64);
+        if (self.len & 63) != 0 {
+            for c_idx in 0..self.valid_iin_writers.len() {
+                if let Some(ref mut w) = self.valid_iin_writers[c_idx] {
+                    w.write_all(&self.valid_iin_cur_words[c_idx].to_le_bytes())?;
+                }
+            }
+        }
+        for w in self.valid_iin_writers.iter_mut().flatten() {
+            w.flush()?;
+        }
+        self.valid_iin_writers.clear();
+
+        self.source_ids.flush()?;
+        drop(self.source_ids);
+
+        let record_keys = self.record_keys.finish()?;
+        let source_ids = map_region_file::<u16>(&self.source_ids_path, self.len)?;
+        source_ids.advise_random();
+
+        let mut raw_cols = Vec::with_capacity(self.raw_cols.len());
+        for w in self.raw_cols {
+            raw_cols.push(w.finish()?);
+        }
+        let mut norm_cols = Vec::with_capacity(self.norm_cols.len());
+        for w in self.norm_cols {
+            norm_cols.push(w.finish()?);
+        }
+        let mut extra_swap_cols = Vec::with_capacity(self.extra_swap_cols.len());
+        for w in self.extra_swap_cols {
+            extra_swap_cols.push(w.finish()?);
+        }
+
+        let mut valid_iin_bits = Vec::with_capacity(self.valid_iin_paths.len());
+        for p_opt in self.valid_iin_paths {
+            if let Some(p) = p_opt {
+                let reg = map_region_file::<u64>(&p, n_words)?;
+                reg.advise_random();
+                valid_iin_bits.push(reg);
+            } else {
+                valid_iin_bits.push(Region::empty());
+            }
+        }
+
+        let norm_specs: Vec<(String, NormalizeMode)> =
+            self.comp_specs.into_iter().map(|(c, nm, _, _)| (c, nm)).collect();
+
+        Ok(ExternalRecordStore {
+            len: self.len,
+            column_names: self.column_names,
+            col_lookup: self.col_lookup,
+            source_names: self.source_names,
+            norm_specs,
+            swap_refs: self.swap_refs,
+            record_keys,
+            source_ids,
+            raw_cols,
+            norm_cols,
+            extra_swap_cols,
+            valid_iin_bits,
+            _work_dir: self.work_dir,
+        })
+    }
+}
+
+/// Read-only disk-backed mmap'd record store for billion-row Entity Resolution.
+#[derive(Debug)]
+pub struct ExternalRecordStore {
+    len: usize,
+    column_names: Vec<String>,
+    col_lookup: HashMap<String, usize>,
+    source_names: Vec<String>,
+    norm_specs: Vec<(String, NormalizeMode)>,
+    swap_refs: Vec<SwapColRef>,
+    record_keys: DiskStringColumn,
+    source_ids: Region<u16>,
+    raw_cols: Vec<DiskStringColumn>,
+    norm_cols: Vec<DiskStringColumn>,
+    extra_swap_cols: Vec<DiskStringColumn>,
+    valid_iin_bits: Vec<Region<u64>>,
+    // MUST BE LAST FIELD so all Mmaps drop before temp directory deletion on Windows!
+    _work_dir: Arc<TempWorkDir>,
+}
+
+impl ExternalRecordStore {
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub fn column_names(&self) -> &[String] {
+        &self.column_names
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.col_lookup.get(name).copied()
+    }
+
+    #[must_use]
+    pub fn source_names(&self) -> &[String] {
+        &self.source_names
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn source_id(&self, rec: RecordId) -> SourceId {
+        SourceId(self.source_ids[rec.as_usize()])
+    }
+
+    #[must_use]
+    pub fn source_name(&self, id: SourceId) -> &str {
+        self.source_names.get(id.0 as usize).map_or("default", String::as_str)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn record_key(&self, rec: RecordId) -> &str {
+        self.record_keys.get(rec.as_usize())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn raw(&self, rec: RecordId, col_idx: usize) -> &str {
+        self.raw_cols[col_idx].get(rec.as_usize())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn norm(&self, comp_idx: usize, rec: RecordId) -> &str {
+        self.norm_cols[comp_idx].get(rec.as_usize())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_valid_iin(&self, comp_idx: usize, rec: RecordId) -> Option<bool> {
+        let bits = self.valid_iin_bits.get(comp_idx)?;
+        if bits.is_empty() {
+            return None;
+        }
+        let idx = rec.as_usize();
+        let w = idx >> 6;
+        Some(w < bits.len() && (bits[w] & (1u64 << (idx & 63))) != 0)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn swap(&self, comp_idx: usize, rec: RecordId) -> Option<&str> {
+        match self.swap_refs.get(comp_idx).copied().unwrap_or(SwapColRef::None) {
+            SwapColRef::None => None,
+            SwapColRef::Comp(idx) => Some(self.norm_cols[idx].get(rec.as_usize())),
+            SwapColRef::Extra(idx) => Some(self.extra_swap_cols[idx].get(rec.as_usize())),
+        }
+    }
+
+    #[must_use]
+    pub fn find_norm_col(&self, column: &str, normalizer: NormalizeMode) -> Option<usize> {
+        self.norm_specs.iter().position(|(c, nm)| c == column && *nm == normalizer)
+    }
+
+    #[must_use]
+    pub fn non_empty_count(&self, rec: RecordId) -> usize {
+        self.raw_cols.iter().filter(|c| !c.get(rec.as_usize()).is_empty()).count()
+    }
+}
+
+/// Zero-copy POD TF dictionary computed via bounded-RAM radix partitioning.
+#[derive(Debug)]
+pub struct ExternalTfDict {
+    pub col_meta: Vec<u64>,
+    pub hashes: Region<u64>,
+    pub counts: Region<u32>,
+    _work_dir: Option<Arc<TempWorkDir>>,
+}
+
+impl ExternalTfDict {
+    #[must_use]
+    #[inline]
+    pub fn tf_col(&self, comp_idx: usize) -> Option<TfColRef<'_>> {
+        if self.col_meta.len() < (comp_idx + 1) * 3 {
+            return None;
+        }
+        let total_non_null = self.col_meta[comp_idx * 3];
+        let start = self.col_meta[comp_idx * 3 + 1] as usize;
+        let end = self.col_meta[comp_idx * 3 + 2] as usize;
+        Some(TfColRef::Pod { total_non_null, hashes: &self.hashes[start..end], counts: &self.counts[start..end] })
+    }
+
+    pub fn build(
+        store: &ExternalRecordStore,
+        model: &ModelSpec,
+        memory_budget_bytes: usize,
+        spill_dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        let n = store.len();
+        let n_comp = model.comparisons.len();
+        let work_dir = TempWorkDir::create("exttf", spill_dir)?;
+        let hashes_path = work_dir.path.join("tf_hashes.bin");
+        let counts_path = work_dir.path.join("tf_counts.bin");
+        let mut h_writer = BufWriter::with_capacity(64 * 1024, File::create(&hashes_path)?);
+        let mut c_writer = BufWriter::with_capacity(64 * 1024, File::create(&counts_path)?);
+
+        let mut col_meta = Vec::with_capacity(n_comp * 3);
+        let mut total_entries = 0u64;
+
+        // Threshold for direct in-memory counting vs radix-partitioned disk spill
+        let in_mem_cap = (memory_budget_bytes / 32).max(16_384);
+
+        for (c_idx, rule) in model.comparisons.iter().enumerate() {
+            let needs_tf = rule.levels.iter().any(|l| l.tf_adjustment);
+            let start = total_entries;
+            if !needs_tf || n == 0 {
+                col_meta.push(0);
+                col_meta.push(start);
+                col_meta.push(start);
+                continue;
+            }
+
+            if n <= in_mem_cap {
+                let mut counts: FastMap<u64, u32> = FastMap::default();
+                let mut total_non_null = 0u64;
+                for r in 0..n {
+                    let v = store.norm(c_idx, RecordId(r as u32));
+                    if !v.is_empty() {
+                        total_non_null += 1;
+                        let h = fnv1a_64(v.as_bytes());
+                        *counts.entry(h).or_insert(0) += 1;
+                    }
+                }
+                let mut entries: Vec<(u64, u32)> = counts.into_iter().filter(|&(_, c)| c > 1).collect();
+                entries.sort_unstable();
+                for (h, c) in entries {
+                    h_writer.write_all(&h.to_le_bytes())?;
+                    c_writer.write_all(&c.to_le_bytes())?;
+                    total_entries += 1;
+                }
+                col_meta.push(total_non_null);
+                col_meta.push(start);
+                col_meta.push(total_entries);
+            } else {
+                // Top-bit radix partition into `parts` files (<= 128 FDs): sorting each partition and
+                // concatenating produces a globally sorted `(hash, count)` stream with zero global merge!
+                let parts = ((n * 8).div_ceil((memory_budget_bytes / 4).max(65_536)))
+                    .clamp(8, 128)
+                    .next_power_of_two()
+                    .min(128);
+                let shift = 64 - parts.trailing_zeros();
+                let pdir = TempWorkDir::create("tfpart", spill_dir)?;
+                let mut p_paths = Vec::with_capacity(parts);
+                let mut p_writers = Vec::with_capacity(parts);
+                for p in 0..parts {
+                    let pp = pdir.path.join(format!("p_{p:03}.bin"));
+                    p_writers.push(BufWriter::with_capacity(16 * 1024, File::create(&pp)?));
+                    p_paths.push(pp);
+                }
+                let mut total_non_null = 0u64;
+                for r in 0..n {
+                    let v = store.norm(c_idx, RecordId(r as u32));
+                    if !v.is_empty() {
+                        total_non_null += 1;
+                        let h = fnv1a_64(v.as_bytes());
+                        let bucket = (h >> shift) as usize;
+                        p_writers[bucket].write_all(&h.to_le_bytes())?;
+                    }
+                }
+                for w in &mut p_writers {
+                    w.flush()?;
+                }
+                drop(p_writers);
+
+                for pp in &p_paths {
+                    let f = File::open(pp)?;
+                    let byte_len = f.metadata()?.len() as usize;
+                    let mut hs = Vec::with_capacity(byte_len / 8);
+                    let mut r = BufReader::with_capacity(64 * 1024, f);
+                    let mut buf = [0u8; 8];
+                    while r.read_exact(&mut buf).is_ok() {
+                        hs.push(u64::from_le_bytes(buf));
+                    }
+                    hs.sort_unstable();
+                    let mut i = 0usize;
+                    while i < hs.len() {
+                        let key = hs[i];
+                        let mut j = i + 1;
+                        while j < hs.len() && hs[j] == key {
+                            j += 1;
+                        }
+                        let cnt = j - i;
+                        if cnt > 1 {
+                            h_writer.write_all(&key.to_le_bytes())?;
+                            c_writer.write_all(&(cnt.min(u32::MAX as usize) as u32).to_le_bytes())?;
+                            total_entries += 1;
+                        }
+                        i = j;
+                    }
+                }
+                col_meta.push(total_non_null);
+                col_meta.push(start);
+                col_meta.push(total_entries);
+            }
+        }
+
+        h_writer.flush()?;
+        c_writer.flush()?;
+        drop(h_writer);
+        drop(c_writer);
+
+        let hashes = map_region_file::<u64>(&hashes_path, total_entries as usize)?;
+        let counts = map_region_file::<u32>(&counts_path, total_entries as usize)?;
+        hashes.advise_random();
+        counts.advise_random();
+
+        Ok(Self { col_meta, hashes, counts, _work_dir: Some(work_dir) })
+    }
+}
+
+/// Disk-backed stream of fixed-size 20-byte scored pairs (`left, right, weight, probability, vetoed`).
+#[derive(Debug)]
+pub struct ExternalScoredPairs {
+    path: PathBuf,
+    count: u64,
+    pub score_histogram: [u64; 10],
+    pub veto_count: u64,
+    _work_dir: Arc<TempWorkDir>,
+}
+
+const SCORED_PAIR_RECORD_BYTES: usize = 20;
+
+fn encode_scored_pair(sp: ScoredPair) -> [u8; SCORED_PAIR_RECORD_BYTES] {
+    let mut buf = [0u8; SCORED_PAIR_RECORD_BYTES];
+    buf[0..4].copy_from_slice(&sp.left.0.to_le_bytes());
+    buf[4..8].copy_from_slice(&sp.right.0.to_le_bytes());
+    buf[8..12].copy_from_slice(&sp.weight.to_le_bytes());
+    buf[12..16].copy_from_slice(&sp.probability.to_le_bytes());
+    buf[16] = u8::from(sp.vetoed);
+    buf
+}
+
+fn decode_scored_pair(buf: &[u8; SCORED_PAIR_RECORD_BYTES]) -> ScoredPair {
+    ScoredPair {
+        left: RecordId(u32::from_le_bytes(buf[0..4].try_into().unwrap())),
+        right: RecordId(u32::from_le_bytes(buf[4..8].try_into().unwrap())),
+        weight: f32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        probability: f32::from_le_bytes(buf[12..16].try_into().unwrap()),
+        vetoed: buf[16] != 0,
+    }
+}
+
+impl ExternalScoredPairs {
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Stream all scored pairs from disk invoking `f(pair)` in O(1) RAM.
+    pub fn for_each<F>(&self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(ScoredPair) -> io::Result<()>,
+    {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let file = File::open(&self.path)?;
+        let mut r = BufReader::with_capacity(256 * 1024, file);
+        let mut buf = [0u8; SCORED_PAIR_RECORD_BYTES];
+        loop {
+            match r.read_exact(&mut buf) {
+                Ok(()) => f(decode_scored_pair(&buf))?,
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Disk-backed or in-memory cluster assignment result using zero-copy [`Region`]s.
+#[derive(Debug)]
+pub struct ExternalClusterResult {
+    pub record_to_cluster: Region<u32>,
+    pub cluster_off: Region<u32>,
+    pub cluster_members: Region<u32>,
+    pub cluster_confidence: Region<f32>,
+    pub summary: ClusterSummary,
+    // MUST BE LAST so Mmaps unmap before temp directory removal!
+    _work_dir: Option<Arc<TempWorkDir>>,
+}
+
+impl ExternalClusterResult {
+    #[must_use]
+    #[inline]
+    pub fn cluster_count(&self) -> usize {
+        self.cluster_confidence.len()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn members_of(&self, cid: ClusterId) -> &[u32] {
+        let s = self.cluster_off[cid.as_usize()] as usize;
+        let e = self.cluster_off[cid.as_usize() + 1] as usize;
+        &self.cluster_members[s..e]
+    }
+}
+
+/// Options controlling the external-memory billion-row resolution pipeline.
+#[derive(Debug, Clone)]
+pub struct ExternalRunOptions {
+    pub memory_budget_mb: usize,
+    pub spill_dir: Option<PathBuf>,
+    pub threads: Option<usize>,
+}
+
+impl Default for ExternalRunOptions {
+    fn default() -> Self {
+        Self { memory_budget_mb: 512, spill_dir: None, threads: None }
+    }
+}
+
+/// Complete disk-backed output of [`run_external_resolution`].
+#[derive(Debug)]
+pub struct ExternalResolutionOutput {
+    pub blocking_stats: BlockingStats,
+    pub scored_pairs: ExternalScoredPairs,
+    pub clusters: ExternalClusterResult,
+    pub tf_dict: ExternalTfDict,
+}
+
+#[derive(Clone, Copy)]
+enum ExtFieldSource {
+    NormCol(usize),
+    RawCol(usize, NormalizeMode),
+    Missing,
+}
+
+fn resolve_ext_field(store: &ExternalRecordStore, column: &str, normalizer: NormalizeMode) -> ExtFieldSource {
+    if let Some(ni) = store.find_norm_col(column, normalizer) {
+        return ExtFieldSource::NormCol(ni);
+    }
+    match store.column_index(column) {
+        Some(ri) => ExtFieldSource::RawCol(ri, normalizer),
+        None => ExtFieldSource::Missing,
+    }
+}
+
+#[inline]
+fn ext_equi_key(
+    store: &ExternalRecordStore,
+    fields: &[BlockingField],
+    sources: &[ExtFieldSource],
+    r: usize,
+) -> Option<u64> {
+    let mut state = FNV1A_64_OFFSET;
+    let rec = RecordId(r as u32);
+    for (field, &src) in fields.iter().zip(sources.iter()) {
+        match src {
+            ExtFieldSource::NormCol(ni) => {
+                let norm = store.norm(ni, rec);
+                if norm.is_empty() {
+                    return None;
+                }
+                let filtered = strip_stop_tokens(norm, &field.stop_tokens);
+                if filtered.is_empty() {
+                    return None;
+                }
+                let sliced = slice_key_part(&filtered, field.prefix_len, field.suffix_len);
+                if sliced.is_empty() {
+                    return None;
+                }
+                state = fnv1a_64_update(state, sliced.as_bytes());
+                state = fnv1a_64_update(state, &[0x1f]);
+            }
+            ExtFieldSource::RawCol(ri, nm) => {
+                let raw = store.raw(rec, ri);
+                if raw.is_empty() {
+                    return None;
+                }
+                let norm = normalize_value_cow(raw, nm);
+                if norm.is_empty() {
+                    return None;
+                }
+                let filtered = strip_stop_tokens(&norm, &field.stop_tokens);
+                if filtered.is_empty() {
+                    return None;
+                }
+                let sliced = slice_key_part(&filtered, field.prefix_len, field.suffix_len);
+                if sliced.is_empty() {
+                    return None;
+                }
+                state = fnv1a_64_update(state, sliced.as_bytes());
+                state = fnv1a_64_update(state, &[0x1f]);
+            }
+            ExtFieldSource::Missing => return None,
+        }
+    }
+    Some(if state == 0 { 1 } else { state })
+}
+
+/// Billion-row-safe canonical prior-pass descriptor (zero `8*N` heap signature arrays!).
+enum ExternalPriorPass {
+    Equi {
+        fields: Vec<BlockingField>,
+        sources: Vec<ExtFieldSource>,
+        skewed_keys: FastSet<u64>,
+    },
+    Snm {
+        rank: Region<u32>,
+        window: usize,
+        _dir: Arc<TempWorkDir>,
+    },
+    Lsh {
+        src: ExtFieldSource,
+        num_hashes: usize,
+        bands: usize,
+        shingle_k: usize,
+        stop_tokens: Vec<String>,
+        skewed_keys_per_band: Vec<FastSet<u64>>,
+    },
+}
+
+impl ExternalPriorPass {
+    #[inline]
+    fn emitted_pair(&self, store: &ExternalRecordStore, a: RecordId, b: RecordId) -> bool {
+        match self {
+            Self::Equi { fields, sources, skewed_keys } => {
+                let Some(ka) = ext_equi_key(store, fields, sources, a.as_usize()) else {
+                    return false;
+                };
+                if skewed_keys.contains(&ka) {
+                    return false;
+                }
+                ext_equi_key(store, fields, sources, b.as_usize()) == Some(ka)
+            }
+            Self::Snm { rank, window, .. } => {
+                let ra = rank[a.as_usize()];
+                let rb = rank[b.as_usize()];
+                ra != u32::MAX && rb != u32::MAX && (ra.abs_diff(rb) as usize) <= *window
+            }
+            Self::Lsh { src, num_hashes, bands, shingle_k, stop_tokens, skewed_keys_per_band } => {
+                let ha = ext_lsh_hashes(store, *src, *num_hashes, *bands, *shingle_k, stop_tokens, a);
+                if ha.len() != *bands {
+                    return false;
+                }
+                let hb = ext_lsh_hashes(store, *src, *num_hashes, *bands, *shingle_k, stop_tokens, b);
+                if hb.len() != *bands {
+                    return false;
+                }
+                for band in 0..*bands {
+                    let h = ha[band];
+                    if h != 0 && h == hb[band] && !skewed_keys_per_band[band].contains(&h) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+#[inline]
+fn ext_lsh_hashes(
+    store: &ExternalRecordStore,
+    src: ExtFieldSource,
+    num_hashes: usize,
+    bands: usize,
+    shingle_k: usize,
+    stop_tokens: &[String],
+    rec: RecordId,
+) -> Vec<u64> {
+    match src {
+        ExtFieldSource::NormCol(ni) => {
+            let f = strip_stop_tokens(store.norm(ni, rec), stop_tokens);
+            minhash_band_hashes(&f, num_hashes, bands, shingle_k)
+        }
+        ExtFieldSource::RawCol(ri, nm) => {
+            let norm = normalize_value_cow(store.raw(rec, ri), nm);
+            let f = strip_stop_tokens(&norm, stop_tokens);
+            minhash_band_hashes(&f, num_hashes, bands, shingle_k)
+        }
+        ExtFieldSource::Missing => Vec::new(),
+    }
+}
+
+#[inline]
+fn ext_already_emitted(prior: &[ExternalPriorPass], store: &ExternalRecordStore, a: RecordId, b: RecordId) -> bool {
+    prior.iter().any(|p| p.emitted_pair(store, a, b))
+}
+
+#[inline]
+fn ext_link_allowed(store: &ExternalRecordStore, mode: LinkMode, a: RecordId, b: RecordId) -> bool {
+    match mode {
+        LinkMode::Dedupe => true,
+        LinkMode::LinkOnly => store.source_id(a) != store.source_id(b),
+    }
+}
+
+#[inline]
+fn score_pair_ext_thresholded(
+    scorer: &CompiledScorer,
+    model: &ModelSpec,
+    store: &ExternalRecordStore,
+    tf_dict: &ExternalTfDict,
+    left: RecordId,
+    right: RecordId,
+) -> Option<ScoredPair> {
+    let mut weight = scorer.prior_log2_odds;
+    let mut vetoed = false;
+
+    for (idx, rule) in model.comparisons.iter().enumerate() {
+        if !scorer.suffix_has_veto[idx] && weight + scorer.suffix_max_weight[idx] + 1e-9 < scorer.review_log2_odds {
+            return None;
+        }
+        let a = store.norm(idx, left);
+        let b = store.norm(idx, right);
+        let ev = evaluate_comparison_ext(
+            rule,
+            a,
+            b,
+            store.is_valid_iin(idx, left),
+            store.is_valid_iin(idx, right),
+            store.swap(idx, left),
+            store.swap(idx, right),
+        );
+        if ev.vetoed {
+            vetoed = true;
+            break;
+        }
+        if let Some(lv_idx) = ev.level_idx {
+            let bf = scorer.base_bf[idx][lv_idx];
+            if scorer.has_tf[idx] {
+                let (_, tf_adj) = compute_tf_adjustment_log2_ref(&rule.levels[lv_idx], tf_dict.tf_col(idx), a, b);
+                weight += bf + tf_adj;
+            } else {
+                weight += bf;
+            }
+        }
+    }
+
+    if vetoed {
+        return Some(ScoredPair { left, right, weight: weight as f32, probability: 0.0, vetoed: true });
+    }
+    if weight < scorer.review_log2_odds {
+        return None;
+    }
+    let prob = log2_odds_to_prob(weight);
+    if (prob as f32) < (model.review_threshold as f32) {
+        return None;
+    }
+    Some(ScoredPair { left, right, weight: weight as f32, probability: prob as f32, vetoed: false })
+}
+
+struct ExtPartOut {
+    blocks_total: u64,
+    blocks_skipped_skew: u64,
+    records_dropped_skew: u64,
+    pairs_raw: u64,
+    pairs_emitted: u64,
+    skewed_keys: Vec<u64>,
+}
+
+struct PairSink {
+    writer: BufWriter<File>,
+    count: u64,
+    score_histogram: [u64; 10],
+    veto_count: u64,
+}
+
+impl PairSink {
+    fn write_one(&mut self, sp: ScoredPair) -> io::Result<()> {
+        self.writer.write_all(&encode_scored_pair(sp))?;
+        self.count += 1;
+        if sp.vetoed {
+            self.veto_count += 1;
+        } else {
+            let bin = ((sp.probability * 10.0).floor() as usize).min(9);
+            self.score_histogram[bin] += 1;
+        }
+        Ok(())
+    }
+
+    fn write_batch(&mut self, batch: &[ScoredPair]) -> io::Result<()> {
+        for &sp in batch {
+            self.write_one(sp)?;
+        }
+        Ok(())
+    }
+}
+
+const WORKER_PAIR_FLUSH_BATCH: usize = 8_192;
+
+/// Execute the full billion-row external-memory Entity Resolution pipeline over a disk-backed [`ExternalRecordStore`].
+#[allow(clippy::too_many_lines)]
+pub fn run_external_resolution(
+    store: &ExternalRecordStore,
+    model: &ModelSpec,
+    opts: &ExternalRunOptions,
+) -> io::Result<ExternalResolutionOutput> {
+    model.validate()?;
+    let n = store.len();
+    let budget_bytes = opts.memory_budget_mb.max(16).saturating_mul(1024 * 1024);
+    let spill_dir = opts.spill_dir.as_deref();
+    let threads = opts
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(16))
+        .max(1);
+
+    let tf_dict = ExternalTfDict::build(store, model, budget_bytes, spill_dir)?;
+    let scorer = CompiledScorer::compile(model);
+
+    let pair_dir = TempWorkDir::create("extpairs", spill_dir)?;
+    let pairs_path = pair_dir.path.join("scored_pairs.bin");
+    let pair_sink = std::sync::Mutex::new(PairSink {
+        writer: BufWriter::with_capacity(256 * 1024, File::create(&pairs_path)?),
+        count: 0,
+        score_histogram: [0u64; 10],
+        veto_count: 0,
+    });
+
+    let mut blocking_stats = BlockingStats::default();
+    let mut prior_passes: Vec<ExternalPriorPass> = Vec::with_capacity(model.blocking.len());
+
+    if n >= 2 {
+        let est_bytes = n.saturating_mul(16).saturating_mul(2);
+        let partitions = choose_partition_count(est_bytes, budget_bytes);
+        let est_part_bytes = (est_bytes / partitions.max(1)).max(4096);
+        let max_concurrent = (budget_bytes / est_part_bytes.saturating_mul(2).max(1)).clamp(1, threads);
+
+        for rule in &model.blocking {
+            match rule {
+                BlockingRule::Equi { name, fields, max_block_size } => {
+                    let sources: Vec<ExtFieldSource> =
+                        fields.iter().map(|f| resolve_ext_field(store, &f.column, f.normalizer)).collect();
+                    let mut pass_stats = PassBlockStats {
+                        pass_name: name.clone(),
+                        spilled_to_disk: true,
+                        spill_partitions: partitions,
+                        ..PassBlockStats::default()
+                    };
+                    let mut spill = SpillPartitions::create(partitions, spill_dir)?;
+                    for r in 0..n {
+                        if let Some(h) = ext_equi_key(store, fields, &sources, r) {
+                            spill.push(h, r as u32)?;
+                        }
+                    }
+                    spill.flush_all()?;
+
+                    let p_count = spill.partition_count();
+                    let next_p = AtomicUsize::new(0);
+                    let mut skewed_keys: FastSet<u64> = FastSet::default();
+                    let results: Vec<std::sync::Mutex<Option<io::Result<ExtPartOut>>>> =
+                        (0..p_count).map(|_| std::sync::Mutex::new(None)).collect();
+                    let spill_ref = &spill;
+                    let prior_ref = &prior_passes;
+                    let scorer_ref = &scorer;
+                    let tf_ref = &tf_dict;
+                    let sink_ref = &pair_sink;
+
+                    // Process in bounded batches; workers stream scored pairs in 8K-pair (~160 KiB) chunks to disk
+                    let batch_size = (max_concurrent * 4).max(16);
+                    let mut batch_start = 0usize;
+                    while batch_start < p_count {
+                        let batch_end = (batch_start + batch_size).min(p_count);
+                        next_p.store(batch_start, Ordering::Relaxed);
+                        std::thread::scope(|s| {
+                            for _ in 0..max_concurrent {
+                                let next_ref = &next_p;
+                                let res_ref = &results;
+                                s.spawn(move || {
+                                    let mut local_pairs: Vec<ScoredPair> = Vec::with_capacity(WORKER_PAIR_FLUSH_BATCH);
+                                    loop {
+                                        let p = next_ref.fetch_add(1, Ordering::Relaxed);
+                                        if p >= batch_end {
+                                            break;
+                                        }
+                                        let outcome: io::Result<ExtPartOut> = (|| {
+                                            let mut entries = spill_ref.read_partition(p)?;
+                                            entries.sort_unstable();
+                                            let mut out = ExtPartOut {
+                                                blocks_total: 0,
+                                                blocks_skipped_skew: 0,
+                                                records_dropped_skew: 0,
+                                                pairs_raw: 0,
+                                                pairs_emitted: 0,
+                                                skewed_keys: Vec::new(),
+                                            };
+                                            let mut i = 0usize;
+                                            while i < entries.len() {
+                                                let key = entries[i].0;
+                                                let mut j = i + 1;
+                                                while j < entries.len() && entries[j].0 == key {
+                                                    j += 1;
+                                                }
+                                                let block_len = j - i;
+                                                if block_len >= 2 {
+                                                    out.blocks_total += 1;
+                                                    if block_len > *max_block_size {
+                                                        out.blocks_skipped_skew += 1;
+                                                        out.records_dropped_skew += block_len as u64;
+                                                        out.skewed_keys.push(key);
+                                                    } else {
+                                                        for a_i in i..j {
+                                                            let a = RecordId(entries[a_i].1);
+                                                            for &(_, b_raw) in &entries[(a_i + 1)..j] {
+                                                                let b = RecordId(b_raw);
+                                                                if a == b {
+                                                                    continue;
+                                                                }
+                                                                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                                                                out.pairs_raw += 1;
+                                                                if ext_link_allowed(store, model.link_mode, lo, hi)
+                                                                    && !ext_already_emitted(prior_ref, store, lo, hi)
+                                                                {
+                                                                    out.pairs_emitted += 1;
+                                                                    if let Some(sp) = score_pair_ext_thresholded(
+                                                                        scorer_ref, model, store, tf_ref, lo, hi,
+                                                                    ) {
+                                                                        local_pairs.push(sp);
+                                                                        if local_pairs.len() >= WORKER_PAIR_FLUSH_BATCH
+                                                                        {
+                                                                            sink_ref
+                                                                                .lock()
+                                                                                .expect("pair sink lock")
+                                                                                .write_batch(&local_pairs)?;
+                                                                            local_pairs.clear();
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                i = j;
+                                            }
+                                            if !local_pairs.is_empty() {
+                                                sink_ref.lock().expect("pair sink lock").write_batch(&local_pairs)?;
+                                                local_pairs.clear();
+                                            }
+                                            Ok(out)
+                                        })(
+                                        );
+                                        *res_ref[p].lock().expect("ext equi lock") = Some(outcome);
+                                    }
+                                });
+                            }
+                        });
+
+                        for slot in &results[batch_start..batch_end] {
+                            if let Some(res) = slot.lock().expect("ext equi drain").take() {
+                                let out = res?;
+                                pass_stats.blocks_total += out.blocks_total;
+                                pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
+                                pass_stats.records_dropped_skew += out.records_dropped_skew;
+                                pass_stats.pairs_raw += out.pairs_raw;
+                                pass_stats.pairs_emitted += out.pairs_emitted;
+                                for sk in out.skewed_keys {
+                                    skewed_keys.insert(sk);
+                                }
+                            }
+                        }
+                        batch_start = batch_end;
+                    }
+
+                    blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
+                    blocking_stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
+                    if n >= 20 && pass_stats.records_dropped_skew > 0 {
+                        let pct = (pass_stats.records_dropped_skew as f64 * 100.0) / n as f64;
+                        if pct > 5.0 {
+                            blocking_stats.warnings.push(format!(
+                                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
+                                pass_stats.pass_name, pass_stats.records_dropped_skew, pass_stats.blocks_skipped_skew
+                            ));
+                        }
+                    }
+                    blocking_stats.passes.push(pass_stats);
+                    prior_passes.push(ExternalPriorPass::Equi { fields: fields.clone(), sources, skewed_keys });
+                }
+                BlockingRule::SortedNeighborhood { name, column, normalizer, window, max_block_size, stop_tokens } => {
+                    let src = resolve_ext_field(store, column, *normalizer);
+                    let snm_dir = TempWorkDir::create("extsnm", spill_dir)?;
+                    let rank_path = snm_dir.path.join("rank.bin");
+                    let rank_file =
+                        OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&rank_path)?;
+                    rank_file.set_len((n as u64).saturating_mul(4))?;
+                    // SAFETY: exclusive freshly created temp file sized `4 * n`.
+                    let mut rank_mmap = unsafe { MmapMut::map_mut(&rank_file)? };
+                    // Initialize all ranks to `u32::MAX` (0xFF bytes)
+                    rank_mmap.fill(0xFF);
+
+                    let mut pass_stats =
+                        PassBlockStats { pass_name: name.clone(), spilled_to_disk: true, ..PassBlockStats::default() };
+
+                    if !matches!(src, ExtFieldSource::Missing) {
+                        let run_byte_budget = (budget_bytes / 4).max(32 * 1024);
+                        let mut run_paths: Vec<PathBuf> = Vec::new();
+                        let mut run_buf: Vec<(String, u32)> = Vec::new();
+                        let mut run_bytes = 0usize;
+
+                        let flush_run = |buf: &mut Vec<(String, u32)>, paths: &mut Vec<PathBuf>| -> io::Result<()> {
+                            if buf.is_empty() {
+                                return Ok(());
+                            }
+                            buf.sort_unstable();
+                            let rp = snm_dir.path.join(format!("run_{:05}.bin", paths.len()));
+                            let mut w = BufWriter::with_capacity(64 * 1024, File::create(&rp)?);
+                            for (k, rid) in buf.iter() {
+                                let kb = k.as_bytes();
+                                w.write_all(&(kb.len() as u32).to_le_bytes())?;
+                                w.write_all(kb)?;
+                                w.write_all(&rid.to_le_bytes())?;
+                            }
+                            w.flush()?;
+                            paths.push(rp);
+                            buf.clear();
+                            Ok(())
+                        };
+
+                        for r in 0..n {
+                            let rec = RecordId(r as u32);
+                            let key_opt = match src {
+                                ExtFieldSource::NormCol(ni) => {
+                                    let s = store.norm(ni, rec);
+                                    if s.is_empty() {
+                                        None
+                                    } else {
+                                        let f = strip_stop_tokens(s, stop_tokens);
+                                        if f.is_empty() { None } else { Some(f.into_owned()) }
+                                    }
+                                }
+                                ExtFieldSource::RawCol(ri, nm) => {
+                                    let s = normalize_value_cow(store.raw(rec, ri), nm);
+                                    if s.is_empty() {
+                                        None
+                                    } else {
+                                        let f = strip_stop_tokens(&s, stop_tokens);
+                                        if f.is_empty() { None } else { Some(f.into_owned()) }
+                                    }
+                                }
+                                ExtFieldSource::Missing => None,
+                            };
+                            if let Some(k) = key_opt {
+                                run_bytes += k.len() + 32;
+                                run_buf.push((k, r as u32));
+                                if run_bytes >= run_byte_budget {
+                                    flush_run(&mut run_buf, &mut run_paths)?;
+                                    run_bytes = 0;
+                                }
+                            }
+                        }
+                        flush_run(&mut run_buf, &mut run_paths)?;
+                        pass_stats.spill_partitions = run_paths.len();
+
+                        run_paths = reduce_snm_runs(&snm_dir.path, run_paths, 128)?;
+
+                        if !run_paths.is_empty() {
+                            let mut readers: Vec<BufReader<File>> = Vec::with_capacity(run_paths.len());
+                            let mut heap: BinaryHeap<Reverse<(String, u32, usize)>> =
+                                BinaryHeap::with_capacity(run_paths.len());
+                            for (idx, rp) in run_paths.iter().enumerate() {
+                                let mut rd = BufReader::with_capacity(32 * 1024, File::open(rp)?);
+                                if let Some((k, rid)) = read_snm_entry(&mut rd)? {
+                                    heap.push(Reverse((k, rid, idx)));
+                                }
+                                readers.push(rd);
+                            }
+
+                            let mut cur_key: Option<String> = None;
+                            let mut cur_group: Vec<u32> = Vec::new();
+                            let mut win_buf: VecDeque<u32> = VecDeque::with_capacity(*window + 1);
+                            let mut kept_pos = 0u32;
+
+                            let mut flush_group = |group: &mut Vec<u32>, rm: &mut MmapMut| -> io::Result<()> {
+                                if group.is_empty() {
+                                    return Ok(());
+                                }
+                                if group.len() > *max_block_size {
+                                    pass_stats.blocks_skipped_skew += 1;
+                                    pass_stats.records_dropped_skew += group.len() as u64;
+                                } else {
+                                    for &rid in group.iter() {
+                                        let off = (rid as usize) * 4;
+                                        rm[off..off + 4].copy_from_slice(&kept_pos.to_le_bytes());
+                                        kept_pos += 1;
+                                        let b = RecordId(rid);
+                                        for &prev in &win_buf {
+                                            let a = RecordId(prev);
+                                            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                                            pass_stats.pairs_raw += 1;
+                                            if ext_link_allowed(store, model.link_mode, lo, hi)
+                                                && !ext_already_emitted(&prior_passes, store, lo, hi)
+                                            {
+                                                pass_stats.pairs_emitted += 1;
+                                                if let Some(sp) =
+                                                    score_pair_ext_thresholded(&scorer, model, store, &tf_dict, lo, hi)
+                                                {
+                                                    pair_sink.lock().expect("pair sink lock").write_one(sp)?;
+                                                }
+                                            }
+                                        }
+                                        if win_buf.len() == *window {
+                                            win_buf.pop_front();
+                                        }
+                                        win_buf.push_back(rid);
+                                    }
+                                }
+                                group.clear();
+                                Ok(())
+                            };
+
+                            while let Some(Reverse((k, rid, r_idx))) = heap.pop() {
+                                if let Some((nk, nrid)) = read_snm_entry(&mut readers[r_idx])? {
+                                    heap.push(Reverse((nk, nrid, r_idx)));
+                                }
+                                if cur_key.as_deref() != Some(k.as_str()) {
+                                    flush_group(&mut cur_group, &mut rank_mmap)?;
+                                    cur_key = Some(k);
+                                }
+                                cur_group.push(rid);
+                            }
+                            flush_group(&mut cur_group, &mut rank_mmap)?;
+                            if kept_pos >= 2 {
+                                pass_stats.blocks_total = 1;
+                            }
+                            drop(readers);
+                            for rp in &run_paths {
+                                let _ = fs::remove_file(rp);
+                            }
+                        }
+                    }
+
+                    rank_mmap.flush()?;
+                    let ro_mmap = rank_mmap.make_read_only()?;
+                    let rank_region = Region::<u32>::from_mmap(Arc::new(ro_mmap), 0, n)
+                        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "failed to map SNM rank"))?;
+                    rank_region.advise_random();
+
+                    blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
+                    blocking_stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
+                    if n >= 20 && pass_stats.records_dropped_skew > 0 {
+                        let pct = (pass_stats.records_dropped_skew as f64 * 100.0) / n as f64;
+                        if pct > 5.0 {
+                            blocking_stats.warnings.push(format!(
+                                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
+                                pass_stats.pass_name, pass_stats.records_dropped_skew, pass_stats.blocks_skipped_skew
+                            ));
+                        }
+                    }
+                    blocking_stats.passes.push(pass_stats);
+                    prior_passes.push(ExternalPriorPass::Snm { rank: rank_region, window: *window, _dir: snm_dir });
+                }
+                BlockingRule::MinHashLsh {
+                    name,
+                    column,
+                    normalizer,
+                    num_hashes,
+                    bands,
+                    shingle_k,
+                    max_block_size,
+                    stop_tokens,
+                } => {
+                    let src = resolve_ext_field(store, column, *normalizer);
+                    let mut pass_stats = PassBlockStats {
+                        pass_name: name.clone(),
+                        spilled_to_disk: true,
+                        spill_partitions: partitions,
+                        ..PassBlockStats::default()
+                    };
+                    let mut skewed_keys_per_band: Vec<FastSet<u64>> = vec![FastSet::default(); *bands];
+
+                    if !matches!(src, ExtFieldSource::Missing) && *bands > 0 {
+                        for band in 0..*bands {
+                            let mut spill = SpillPartitions::create(partitions, spill_dir)?;
+                            for r in 0..n {
+                                let bh = ext_lsh_hashes(
+                                    store,
+                                    src,
+                                    *num_hashes,
+                                    *bands,
+                                    *shingle_k,
+                                    stop_tokens,
+                                    RecordId(r as u32),
+                                );
+                                if let Some(&h) = bh.get(band)
+                                    && h != 0
+                                {
+                                    spill.push(h, r as u32)?;
+                                }
+                            }
+                            spill.flush_all()?;
+                            let p_count = spill.partition_count();
+                            let next_p = AtomicUsize::new(0);
+                            let results: Vec<std::sync::Mutex<Option<io::Result<ExtPartOut>>>> =
+                                (0..p_count).map(|_| std::sync::Mutex::new(None)).collect();
+                            let spill_ref = &spill;
+                            let prior_ref = &prior_passes;
+                            let (prev_skewed_ref, cur_skewed_slice) = skewed_keys_per_band.split_at_mut(band);
+                            let cur_skewed_band = &mut cur_skewed_slice[0];
+                            let prev_skewed_ref: &[FastSet<u64>] = prev_skewed_ref;
+                            let scorer_ref = &scorer;
+                            let tf_ref = &tf_dict;
+                            let sink_ref = &pair_sink;
+
+                            let batch_size = (max_concurrent * 4).max(16);
+                            let mut batch_start = 0usize;
+                            while batch_start < p_count {
+                                let batch_end = (batch_start + batch_size).min(p_count);
+                                next_p.store(batch_start, Ordering::Relaxed);
+                                std::thread::scope(|s| {
+                                    for _ in 0..max_concurrent {
+                                        let next_ref = &next_p;
+                                        let res_ref = &results;
+                                        s.spawn(move || {
+                                            let mut local_pairs: Vec<ScoredPair> =
+                                                Vec::with_capacity(WORKER_PAIR_FLUSH_BATCH);
+                                            loop {
+                                                let p = next_ref.fetch_add(1, Ordering::Relaxed);
+                                                if p >= batch_end {
+                                                    break;
+                                                }
+                                                let outcome: io::Result<ExtPartOut> = (|| {
+                                                    let mut entries = spill_ref.read_partition(p)?;
+                                                    entries.sort_unstable();
+                                                    let mut out = ExtPartOut {
+                                                        blocks_total: 0,
+                                                        blocks_skipped_skew: 0,
+                                                        records_dropped_skew: 0,
+                                                        pairs_raw: 0,
+                                                        pairs_emitted: 0,
+                                                        skewed_keys: Vec::new(),
+                                                    };
+                                                    let mut i = 0usize;
+                                                    while i < entries.len() {
+                                                        let key = entries[i].0;
+                                                        let mut j = i + 1;
+                                                        while j < entries.len() && entries[j].0 == key {
+                                                            j += 1;
+                                                        }
+                                                        let block_len = j - i;
+                                                        if block_len >= 2 {
+                                                            out.blocks_total += 1;
+                                                            if block_len > *max_block_size {
+                                                                out.blocks_skipped_skew += 1;
+                                                                out.records_dropped_skew += block_len as u64;
+                                                                out.skewed_keys.push(key);
+                                                            } else {
+                                                                for a_i in i..j {
+                                                                    let a = RecordId(entries[a_i].1);
+                                                                    let ha_opt = if band > 0 {
+                                                                        Some(ext_lsh_hashes(
+                                                                            store,
+                                                                            src,
+                                                                            *num_hashes,
+                                                                            *bands,
+                                                                            *shingle_k,
+                                                                            stop_tokens,
+                                                                            a,
+                                                                        ))
+                                                                    } else {
+                                                                        None
+                                                                    };
+                                                                    for &(_, b_raw) in &entries[(a_i + 1)..j] {
+                                                                        let b = RecordId(b_raw);
+                                                                        if a == b {
+                                                                            continue;
+                                                                        }
+                                                                        let (lo, hi) =
+                                                                            if a < b { (a, b) } else { (b, a) };
+                                                                        if let Some(ref ha) = ha_opt {
+                                                                            let hb = ext_lsh_hashes(
+                                                                                store,
+                                                                                src,
+                                                                                *num_hashes,
+                                                                                *bands,
+                                                                                *shingle_k,
+                                                                                stop_tokens,
+                                                                                b,
+                                                                            );
+                                                                            let mut dup_prev = false;
+                                                                            for pb in 0..band {
+                                                                                let h = ha[pb];
+                                                                                if h != 0
+                                                                                    && h == hb[pb]
+                                                                                    && !prev_skewed_ref[pb]
+                                                                                        .contains(&h)
+                                                                                {
+                                                                                    dup_prev = true;
+                                                                                    break;
+                                                                                }
+                                                                            }
+                                                                            if dup_prev {
+                                                                                continue;
+                                                                            }
+                                                                        }
+                                                                        out.pairs_raw += 1;
+                                                                        if ext_link_allowed(
+                                                                            store,
+                                                                            model.link_mode,
+                                                                            lo,
+                                                                            hi,
+                                                                        ) && !ext_already_emitted(
+                                                                            prior_ref, store, lo, hi,
+                                                                        ) {
+                                                                            out.pairs_emitted += 1;
+                                                                            if let Some(sp) =
+                                                                                score_pair_ext_thresholded(
+                                                                                    scorer_ref, model, store, tf_ref,
+                                                                                    lo, hi,
+                                                                                )
+                                                                            {
+                                                                                local_pairs.push(sp);
+                                                                                if local_pairs.len()
+                                                                                    >= WORKER_PAIR_FLUSH_BATCH
+                                                                                {
+                                                                                    sink_ref
+                                                                                        .lock()
+                                                                                        .expect("pair sink lock")
+                                                                                        .write_batch(&local_pairs)?;
+                                                                                    local_pairs.clear();
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        i = j;
+                                                    }
+                                                    if !local_pairs.is_empty() {
+                                                        sink_ref
+                                                            .lock()
+                                                            .expect("pair sink lock")
+                                                            .write_batch(&local_pairs)?;
+                                                        local_pairs.clear();
+                                                    }
+                                                    Ok(out)
+                                                })();
+                                                *res_ref[p].lock().expect("ext lsh lock") = Some(outcome);
+                                            }
+                                        });
+                                    }
+                                });
+
+                                for slot in &results[batch_start..batch_end] {
+                                    if let Some(res) = slot.lock().expect("ext lsh drain").take() {
+                                        let out = res?;
+                                        pass_stats.blocks_total += out.blocks_total;
+                                        pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
+                                        pass_stats.records_dropped_skew += out.records_dropped_skew;
+                                        pass_stats.pairs_raw += out.pairs_raw;
+                                        pass_stats.pairs_emitted += out.pairs_emitted;
+                                        for sk in out.skewed_keys {
+                                            cur_skewed_band.insert(sk);
+                                        }
+                                    }
+                                }
+                                batch_start = batch_end;
+                            }
+                        }
+                    }
+
+                    blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
+                    blocking_stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
+                    if n >= 20 && pass_stats.records_dropped_skew > 0 {
+                        let pct = (pass_stats.records_dropped_skew as f64 * 100.0) / n as f64;
+                        if pct > 5.0 {
+                            blocking_stats.warnings.push(format!(
+                                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
+                                pass_stats.pass_name, pass_stats.records_dropped_skew, pass_stats.blocks_skipped_skew
+                            ));
+                        }
+                    }
+                    blocking_stats.passes.push(pass_stats);
+                    prior_passes.push(ExternalPriorPass::Lsh {
+                        src,
+                        num_hashes: *num_hashes,
+                        bands: *bands,
+                        shingle_k: *shingle_k,
+                        stop_tokens: stop_tokens.clone(),
+                        skewed_keys_per_band,
+                    });
+                }
+            }
+        }
+    }
+
+    drop(prior_passes);
+    let mut sink = pair_sink.into_inner().expect("pair sink unwrap");
+    sink.writer.flush()?;
+    drop(sink.writer);
+
+    let scored_pairs = ExternalScoredPairs {
+        path: pairs_path,
+        count: sink.count,
+        score_histogram: sink.score_histogram,
+        veto_count: sink.veto_count,
+        _work_dir: pair_dir,
+    };
+
+    // Step 3: Streaming file-backed Afforest WCC + local Anti-Chaining Correlation Clustering
+    let ccfg = ClusterConfig {
+        match_threshold: model.match_threshold,
+        anti_chaining: model.anti_chaining,
+        cut_threshold: model.anti_chaining_cut_threshold,
+        missing_edge_penalty: model.anti_chaining_missing_edge_penalty,
+    };
+    let clusters = cluster_external(store, model, &scored_pairs, &ccfg, budget_bytes, spill_dir)?;
+
+    Ok(ExternalResolutionOutput { blocking_stats, scored_pairs, clusters, tf_dict })
+}
+
+/// File-backed or in-memory Afforest WCC + anti-chaining clustering producing a `Region`-backed [`ExternalClusterResult`].
+#[allow(clippy::too_many_lines)]
+fn cluster_external(
+    store: &ExternalRecordStore,
+    model: &ModelSpec,
+    scored_pairs: &ExternalScoredPairs,
+    cfg: &ClusterConfig,
+    budget_bytes: usize,
+    spill_dir: Option<&Path>,
+) -> io::Result<ExternalClusterResult> {
+    let n = store.len();
+    if n == 0 {
+        return Ok(ExternalClusterResult {
+            record_to_cluster: Region::empty(),
+            cluster_off: Region::owned(vec![0u32]),
+            cluster_members: Region::empty(),
+            cluster_confidence: Region::empty(),
+            summary: ClusterSummary::default(),
+            _work_dir: None,
+        });
+    }
+
+    let work_dir = TempWorkDir::create("extcluster", spill_dir)?;
+    let use_mmap_uf = n.saturating_mul(4) > budget_bytes / 2;
+
+    // 1. Streaming Afforest WCC (4*N bytes: file-backed MmapMut when > budget/2, else Vec<u32>)
+    let mut parent_vec: Vec<u32>;
+    let mut parent_mmap: Option<MmapMut> = None;
+    if use_mmap_uf {
+        let uf_path = work_dir.path.join("uf_parent.bin");
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&uf_path)?;
+        f.set_len((n as u64).saturating_mul(4))?;
+        // SAFETY: exclusive temp file of exact length `4 * n`.
+        let mut mm = unsafe { MmapMut::map_mut(&f)? };
+        for i in 0..n {
+            mm[i * 4..(i + 1) * 4].copy_from_slice(&(i as u32).to_le_bytes());
+        }
+        parent_mmap = Some(mm);
+        parent_vec = Vec::new();
+    } else {
+        parent_vec = (0..n as u32).collect();
+    }
+
+    let mut cannot_links: FastSet<(u32, u32)> = FastSet::default();
+
+    // Pass 1 over scored_pairs.bin: union ONLY accepted positive match edges (zero RAM for unrelated vetoed pairs!)
+    scored_pairs.for_each(|p| {
+        if p.vetoed || f64::from(p.probability) < cfg.match_threshold {
+            return Ok(());
+        }
+        let (a, b) = if p.left < p.right { (p.left.0, p.right.0) } else { (p.right.0, p.left.0) };
+        if a == b || (b as usize) >= n {
+            return Ok(());
+        }
+        if let Some(ref mut mm) = parent_mmap {
+            uf_union_mmap(mm, a as usize, b as usize);
+        } else {
+            uf_union_slice(&mut parent_vec, a as usize, b as usize);
+        }
+        Ok(())
+    })?;
+
+    // Full path compression
+    if let Some(ref mut mm) = parent_mmap {
+        for i in 0..n {
+            let mut r = read_u32_mmap(mm, i) as usize;
+            while read_u32_mmap(mm, r) as usize != r {
+                r = read_u32_mmap(mm, r) as usize;
+            }
+            write_u32_mmap(mm, i, r as u32);
+        }
+    } else {
+        for i in 0..n {
+            let mut r = parent_vec[i] as usize;
+            while parent_vec[r] as usize != r {
+                r = parent_vec[r] as usize;
+            }
+            parent_vec[i] = r as u32;
+        }
+    }
+
+    // Identify ONLY multi-record roots (singletons never enter HashMaps!)
+    let mut non_singleton_roots: FastMap<u32, Vec<u32>> = FastMap::default();
+    if let Some(ref mm) = parent_mmap {
+        for i in 0..n {
+            let r = read_u32_mmap(mm, i);
+            if r != i as u32 {
+                non_singleton_roots.entry(r).or_insert_with(|| vec![r]).push(i as u32);
+            }
+        }
+    } else {
+        for (i, &r) in parent_vec.iter().enumerate() {
+            if r != i as u32 {
+                non_singleton_roots.entry(r).or_insert_with(|| vec![r]).push(i as u32);
+            }
+        }
+    }
+
+    let multi_comps: Vec<Vec<u32>> = non_singleton_roots.into_values().collect();
+
+    // Detect transitive cannot-links inside multi-record components reading directly from mmap'd store
+    let cl_rules: Vec<usize> = model
+        .comparisons
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.cannot_link_on_mismatch || r.levels.iter().any(|l| l.cannot_link))
+        .map(|(idx, _)| idx)
+        .collect();
+    if !cl_rules.is_empty() && !multi_comps.is_empty() {
+        for members in &multi_comps {
+            for &c_idx in &cl_rules {
+                let rule = &model.comparisons[c_idx];
+                if rule.cannot_link_on_mismatch
+                    && rule.swap_column.is_none()
+                    && matches!(rule.comparator, ComparatorKind::IinBin | ComparatorKind::Exact)
+                {
+                    let mut populated: Vec<(u32, String)> = Vec::new();
+                    let mut first_val: Option<&str> = None;
+                    let mut has_conflict = false;
+                    for &rid in members {
+                        let rec = RecordId(rid);
+                        let v = store.norm(c_idx, rec);
+                        if v.is_empty() {
+                            continue;
+                        }
+                        if rule.comparator == ComparatorKind::IinBin {
+                            if store.is_valid_iin(c_idx, rec) == Some(true) {
+                                populated.push((rid, v.to_string()));
+                            }
+                        } else {
+                            populated.push((rid, v.to_string()));
+                        }
+                    }
+                    for (_, val) in &populated {
+                        match first_val {
+                            None => first_val = Some(val.as_str()),
+                            Some(f) if f != val.as_str() => {
+                                has_conflict = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_conflict {
+                        for i in 0..populated.len() {
+                            for j in (i + 1)..populated.len() {
+                                if populated[i].1 != populated[j].1 {
+                                    let (a, b) = if populated[i].0 < populated[j].0 {
+                                        (populated[i].0, populated[j].0)
+                                    } else {
+                                        (populated[j].0, populated[i].0)
+                                    };
+                                    cannot_links.insert((a, b));
+                                }
+                            }
+                        }
+                    }
+                } else if (rule.cannot_link_on_mismatch || rule.levels.iter().any(|l| l.cannot_link))
+                    && members.len() <= 512
+                {
+                    for i in 0..members.len() {
+                        let a = RecordId(members[i]);
+                        let va = store.norm(c_idx, a);
+                        if va.is_empty() {
+                            continue;
+                        }
+                        for &mb in &members[(i + 1)..] {
+                            let b = RecordId(mb);
+                            let vb = store.norm(c_idx, b);
+                            if vb.is_empty() {
+                                continue;
+                            }
+                            if evaluate_comparison_ext(
+                                rule,
+                                va,
+                                vb,
+                                store.is_valid_iin(c_idx, a),
+                                store.is_valid_iin(c_idx, b),
+                                store.swap(c_idx, a),
+                                store.swap(c_idx, b),
+                            )
+                            .vetoed
+                            {
+                                let (lo, hi) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
+                                cannot_links.insert((lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2 over scored_pairs.bin: index edge weights AND intra-component cannot-links ONLY for multi-record WCCs
+    let mut edge_weights: FastMap<(u32, u32), f32> = FastMap::default();
+    let mut multi_bits: Vec<u64> = vec![0u64; n.div_ceil(64)];
+    let mut multi_member_count = 0usize;
+    for comp in &multi_comps {
+        for &r in comp {
+            let ru = r as usize;
+            let mask = 1u64 << (ru & 63);
+            if (multi_bits[ru >> 6] & mask) == 0 {
+                multi_bits[ru >> 6] |= mask;
+                multi_member_count += 1;
+            }
+        }
+    }
+    let is_multi_member = |r: usize, bits: &[u64]| -> bool { (bits[r >> 6] & (1u64 << (r & 63))) != 0 };
+    if !multi_comps.is_empty() {
+        scored_pairs.for_each(|p| {
+            let (a, b) = if p.left < p.right { (p.left.0, p.right.0) } else { (p.right.0, p.left.0) };
+            if a == b || (b as usize) >= n {
+                return Ok(());
+            }
+            if !is_multi_member(a as usize, &multi_bits) || !is_multi_member(b as usize, &multi_bits) {
+                return Ok(());
+            }
+            let ra =
+                if let Some(ref mm) = parent_mmap { read_u32_mmap(mm, a as usize) } else { parent_vec[a as usize] };
+            let rb =
+                if let Some(ref mm) = parent_mmap { read_u32_mmap(mm, b as usize) } else { parent_vec[b as usize] };
+            if ra == rb {
+                if p.vetoed {
+                    cannot_links.insert((a, b));
+                } else {
+                    edge_weights.entry((a, b)).and_modify(|w| *w = w.max(p.probability)).or_insert(p.probability);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    drop(parent_mmap);
+    drop(parent_vec);
+
+    let link_only_sids: Option<Vec<SourceId>> = if model.link_mode == LinkMode::LinkOnly {
+        Some((0..n).map(|r| store.source_id(RecordId(r as u32))).collect())
+    } else {
+        None
+    };
+
+    let (mut refined_clusters, anti_chaining_splits, cannot_link_conflicts_resolved) =
+        refine_multi_components(multi_comps, &edge_weights, &cannot_links, link_only_sids.as_deref(), cfg);
+    drop(link_only_sids);
+    drop(cannot_links);
+
+    for c in &mut refined_clusters {
+        c.sort_unstable();
+    }
+    refined_clusters.sort_unstable_by_key(|c| c[0]);
+    let refined_confidences =
+        compute_refined_cluster_confidences(&refined_clusters, &edge_weights, cfg.match_threshold);
+
+    // Write final flat CSR cluster arrays directly to disk files so even 1B records stay bounded in RAM!
+    let singleton_base_count = n - multi_member_count;
+    let c_count = singleton_base_count + refined_clusters.len();
+
+    let r2c_path = work_dir.path.join("record_to_cluster.bin");
+    let off_path = work_dir.path.join("cluster_off.bin");
+    let mem_path = work_dir.path.join("cluster_members.bin");
+    let conf_path = work_dir.path.join("cluster_confidence.bin");
+
+    let r2c_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&r2c_path)?;
+    r2c_file.set_len((n as u64).saturating_mul(4))?;
+    // SAFETY: exclusive temp file of length `4 * n`.
+    let mut r2c_mmap = unsafe { MmapMut::map_mut(&r2c_file)? };
+    let mut off_w = BufWriter::with_capacity(64 * 1024, File::create(&off_path)?);
+    let mut mem_w = BufWriter::with_capacity(64 * 1024, File::create(&mem_path)?);
+    let mut conf_w = BufWriter::with_capacity(64 * 1024, File::create(&conf_path)?);
+
+    off_w.write_all(&0u32.to_le_bytes())?;
+    let mut members_written = 0u32;
+    let mut singletons = 0usize;
+    let mut max_cluster_size = 0usize;
+    let mut s_rec = 0usize;
+    let mut m_idx = 0usize;
+    let mut cid = 0u32;
+
+    loop {
+        while s_rec < n && is_multi_member(s_rec, &multi_bits) {
+            s_rec += 1;
+        }
+        let next_s = if s_rec < n { Some(s_rec as u32) } else { None };
+        let next_m = refined_clusters.get(m_idx).map(|c| c[0]);
+        match (next_s, next_m) {
+            (None, None) => break,
+            (Some(sr), None) => {
+                max_cluster_size = max_cluster_size.max(1);
+                singletons += 1;
+                conf_w.write_all(&1.0f32.to_le_bytes())?;
+                write_u32_mmap(&mut r2c_mmap, sr as usize, cid);
+                mem_w.write_all(&sr.to_le_bytes())?;
+                members_written += 1;
+                off_w.write_all(&members_written.to_le_bytes())?;
+                cid += 1;
+                s_rec += 1;
+            }
+            (Some(sr), Some(mr)) if sr < mr => {
+                max_cluster_size = max_cluster_size.max(1);
+                singletons += 1;
+                conf_w.write_all(&1.0f32.to_le_bytes())?;
+                write_u32_mmap(&mut r2c_mmap, sr as usize, cid);
+                mem_w.write_all(&sr.to_le_bytes())?;
+                members_written += 1;
+                off_w.write_all(&members_written.to_le_bytes())?;
+                cid += 1;
+                s_rec += 1;
+            }
+            (_, Some(_)) => {
+                let members = &refined_clusters[m_idx];
+                max_cluster_size = max_cluster_size.max(members.len());
+                if members.len() == 1 {
+                    singletons += 1;
+                }
+                let conf = refined_confidences[m_idx];
+                conf_w.write_all(&conf.to_le_bytes())?;
+                for &r in members {
+                    write_u32_mmap(&mut r2c_mmap, r as usize, cid);
+                    mem_w.write_all(&r.to_le_bytes())?;
+                    members_written += 1;
+                }
+                off_w.write_all(&members_written.to_le_bytes())?;
+                cid += 1;
+                m_idx += 1;
+            }
+        }
+    }
+
+    r2c_mmap.flush()?;
+    let r2c_ro = r2c_mmap.make_read_only()?;
+    off_w.flush()?;
+    mem_w.flush()?;
+    conf_w.flush()?;
+    drop(off_w);
+    drop(mem_w);
+    drop(conf_w);
+
+    let record_to_cluster = Region::<u32>::from_mmap(Arc::new(r2c_ro), 0, n)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "failed to map record_to_cluster"))?;
+    let cluster_off = map_region_file::<u32>(&off_path, c_count + 1)?;
+    let cluster_members = map_region_file::<u32>(&mem_path, n)?;
+    let cluster_confidence = map_region_file::<f32>(&conf_path, c_count)?;
+
+    let summary = ClusterSummary {
+        record_count: n,
+        cluster_count: c_count,
+        singleton_clusters: singletons,
+        multi_record_clusters: c_count - singletons,
+        max_cluster_size,
+        anti_chaining_splits,
+        cannot_link_conflicts_resolved,
+    };
+
+    Ok(ExternalClusterResult {
+        record_to_cluster,
+        cluster_off,
+        cluster_members,
+        cluster_confidence,
+        summary,
+        _work_dir: Some(work_dir),
+    })
+}
+
+#[inline]
+fn read_u32_mmap(mm: &MmapMut, idx: usize) -> u32 {
+    let off = idx * 4;
+    u32::from_le_bytes(mm[off..off + 4].try_into().unwrap())
+}
+
+#[inline]
+fn write_u32_mmap(mm: &mut MmapMut, idx: usize, val: u32) {
+    let off = idx * 4;
+    mm[off..off + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+#[inline]
+fn uf_union_mmap(mm: &mut MmapMut, mut u: usize, mut v: usize) {
+    while read_u32_mmap(mm, u) as usize != u {
+        let p = read_u32_mmap(mm, u) as usize;
+        let gp = read_u32_mmap(mm, p);
+        write_u32_mmap(mm, u, gp);
+        u = gp as usize;
+    }
+    while read_u32_mmap(mm, v) as usize != v {
+        let p = read_u32_mmap(mm, v) as usize;
+        let gp = read_u32_mmap(mm, p);
+        write_u32_mmap(mm, v, gp);
+        v = gp as usize;
+    }
+    if u < v {
+        write_u32_mmap(mm, v, u as u32);
+    } else if v < u {
+        write_u32_mmap(mm, u, v as u32);
+    }
+}
+
+#[inline]
+fn uf_union_slice(parent: &mut [u32], mut u: usize, mut v: usize) {
+    while parent[u] as usize != u {
+        let gp = parent[parent[u] as usize];
+        parent[u] = gp;
+        u = gp as usize;
+    }
+    while parent[v] as usize != v {
+        let gp = parent[parent[v] as usize];
+        parent[v] = gp;
+        v = gp as usize;
+    }
+    if u < v {
+        parent[v] = u as u32;
+    } else if v < u {
+        parent[u] = v as u32;
+    }
+}
+
+/// Stream Golden Records one cluster at a time directly from [`ExternalRecordStore`] + [`ExternalClusterResult`]
+/// without ever allocating a full `Vec<GoldenRecord>` in RAM.
+pub fn stream_golden_records<F>(
+    store: &ExternalRecordStore,
+    clusters: &ExternalClusterResult,
+    survivorship: &HashMap<String, SurvivorshipStrategy>,
+    mut emit: F,
+) -> io::Result<()>
+where
+    F: FnMut(&GoldenRecord) -> io::Result<()>,
+{
+    let col_names = store.column_names();
+    for cid in 0..clusters.cluster_count() {
+        let members = clusters.members_of(ClusterId(cid as u32));
+        let member_ids: Vec<String> = members.iter().map(|&r| store.record_key(RecordId(r)).to_string()).collect();
+        let mut fields = BTreeMap::new();
+        let mut lineage = BTreeMap::new();
+
+        for (ci, col_name) in col_names.iter().enumerate() {
+            let strat = survivorship.get(col_name).cloned().unwrap_or(SurvivorshipStrategy::MostFrequent);
+            if let Some((val, src_rec)) = pick_ext_surviving(store, members, ci, &strat) {
+                fields.insert(col_name.clone(), val.to_string());
+                lineage.insert(col_name.clone(), store.record_key(src_rec).to_string());
+            }
+        }
+
+        let gr = GoldenRecord {
+            cluster_id: cid as u32,
+            member_count: members.len(),
+            member_ids,
+            confidence: clusters.cluster_confidence[cid],
+            fields,
+            lineage,
+        };
+        emit(&gr)?;
+    }
+    Ok(())
+}
+
+fn pick_ext_surviving<'a>(
+    store: &'a ExternalRecordStore,
+    members: &[u32],
+    col_idx: usize,
+    strategy: &SurvivorshipStrategy,
+) -> Option<(&'a str, RecordId)> {
+    let mut populated: Vec<(RecordId, &'a str)> = Vec::new();
+    for &r in members {
+        let rid = RecordId(r);
+        let v = store.raw(rid, col_idx);
+        if !v.is_empty() {
+            populated.push((rid, v));
+        }
+    }
+    if populated.is_empty() {
+        return None;
+    }
+    match strategy {
+        SurvivorshipStrategy::First => Some((populated[0].1, populated[0].0)),
+        SurvivorshipStrategy::Longest => populated
+            .into_iter()
+            .max_by(|a, b| a.1.chars().count().cmp(&b.1.chars().count()).then_with(|| b.0.cmp(&a.0)))
+            .map(|(r, v)| (v, r)),
+        SurvivorshipStrategy::MostComplete => populated
+            .into_iter()
+            .max_by(|a, b| store.non_empty_count(a.0).cmp(&store.non_empty_count(b.0)).then_with(|| b.0.cmp(&a.0)))
+            .map(|(r, v)| (v, r)),
+        SurvivorshipStrategy::SourcePriority { sources } => {
+            for pref in sources {
+                if let Some(&(rid, v)) = populated.iter().find(|&&(r, _)| store.source_name(store.source_id(r)) == pref)
+                {
+                    return Some((v, rid));
+                }
+            }
+            Some((populated[0].1, populated[0].0))
+        }
+        SurvivorshipStrategy::MostFrequent => {
+            let mut freq: HashMap<&'a str, (usize, RecordId)> = HashMap::new();
+            for &(rid, v) in &populated {
+                freq.entry(v).and_modify(|e| e.0 += 1).or_insert((1, rid));
+            }
+            freq.into_iter()
+                .max_by(|a, b| {
+                    a.1.0
+                        .cmp(&b.1.0)
+                        .then_with(|| a.0.chars().count().cmp(&b.0.chars().count()))
+                        .then_with(|| b.0.cmp(a.0))
+                })
+                .map(|(v, (_, r))| (v, r))
+        }
+    }
+}
+
+/// Write a full, CRC32C-verified `RMATCH01` index directly from [`ExternalRecordStore`] and
+/// [`ExternalResolutionOutput`] using `StreamingRmatchWriter` — zero giant `Vec<u8>` buffer in RAM!
+#[allow(clippy::too_many_lines)]
+pub fn write_rmatch01_streaming(
+    out_path: &Path,
+    dataset: &str,
+    store: &ExternalRecordStore,
+    model: &ModelSpec,
+    out: &ExternalResolutionOutput,
+    memory_budget_mb: usize,
+    spill_dir: Option<&Path>,
+) -> io::Result<u64> {
+    let n = store.len();
+    let c = out.clusters.cluster_count();
+    let budget_bytes = memory_budget_mb.max(16).saturating_mul(1024 * 1024);
+    let idx_dir = TempWorkDir::create("extidx", spill_dir)?;
+
+    // 1. Build BlockingIndex sections via top-bit radix partitioning (bounded RAM!)
+    let b_keys_path = idx_dir.path.join("b_keys.bin");
+    let b_fence_path = idx_dir.path.join("b_fence.bin");
+    let b_off_path = idx_dir.path.join("b_off.bin");
+    let b_recs_path = idx_dir.path.join("b_recs.bin");
+    let mut b_keys_w = BufWriter::with_capacity(64 * 1024, File::create(&b_keys_path)?);
+    let mut b_fence_w = BufWriter::with_capacity(64 * 1024, File::create(&b_fence_path)?);
+    let mut b_off_w = BufWriter::with_capacity(64 * 1024, File::create(&b_off_path)?);
+    let mut b_recs_w = BufWriter::with_capacity(64 * 1024, File::create(&b_recs_path)?);
+    b_off_w.write_all(&0u64.to_le_bytes())?;
+
+    let mut block_pass_ranges = Vec::with_capacity(model.blocking.len() * 2);
+    let mut block_fence_ranges = Vec::with_capacity(model.blocking.len() * 2);
+    let mut b_keys_len = 0u64;
+    let mut b_fence_len = 0u64;
+    let mut b_recs_len = 0u64;
+
+    let parts =
+        ((n.saturating_mul(12)).div_ceil((budget_bytes / 4).max(65_536))).clamp(4, 128).next_power_of_two().min(128);
+    let shift = 64 - parts.trailing_zeros();
+
+    for rule in &model.blocking {
+        let key_start = b_keys_len;
+        let fence_start = b_fence_len;
+        match rule {
+            BlockingRule::Equi { fields, max_block_size, .. } => {
+                let sources: Vec<ExtFieldSource> =
+                    fields.iter().map(|f| resolve_ext_field(store, &f.column, f.normalizer)).collect();
+                let pdir = TempWorkDir::create("bpost", spill_dir)?;
+                let mut p_paths = Vec::with_capacity(parts);
+                let mut p_w = Vec::with_capacity(parts);
+                for p in 0..parts {
+                    let pp = pdir.path.join(format!("p_{p:03}.bin"));
+                    p_w.push(BufWriter::with_capacity(16 * 1024, File::create(&pp)?));
+                    p_paths.push(pp);
+                }
+                for r in 0..n {
+                    if let Some(h) = ext_equi_key(store, fields, &sources, r) {
+                        let b = (h >> shift) as usize;
+                        p_w[b].write_all(&h.to_le_bytes())?;
+                        p_w[b].write_all(&(r as u32).to_le_bytes())?;
+                    }
+                }
+                for w in &mut p_w {
+                    w.flush()?;
+                }
+                drop(p_w);
+                emit_radix_postings(
+                    &p_paths,
+                    *max_block_size,
+                    key_start,
+                    &mut b_keys_w,
+                    &mut b_fence_w,
+                    &mut b_off_w,
+                    &mut b_recs_w,
+                    &mut b_keys_len,
+                    &mut b_fence_len,
+                    &mut b_recs_len,
+                )?;
+            }
+            BlockingRule::MinHashLsh {
+                column,
+                normalizer,
+                num_hashes,
+                bands,
+                shingle_k,
+                max_block_size,
+                stop_tokens,
+                ..
+            } => {
+                let src = resolve_ext_field(store, column, *normalizer);
+                if !matches!(src, ExtFieldSource::Missing) && *bands > 0 {
+                    let pdir = TempWorkDir::create("lpost", spill_dir)?;
+                    let mut p_paths = Vec::with_capacity(parts);
+                    let mut p_w = Vec::with_capacity(parts);
+                    for p in 0..parts {
+                        let pp = pdir.path.join(format!("p_{p:03}.bin"));
+                        p_w.push(BufWriter::with_capacity(16 * 1024, File::create(&pp)?));
+                        p_paths.push(pp);
+                    }
+                    for r in 0..n {
+                        for h in
+                            ext_lsh_hashes(store, src, *num_hashes, *bands, *shingle_k, stop_tokens, RecordId(r as u32))
+                        {
+                            if h != 0 {
+                                let b = (h >> shift) as usize;
+                                p_w[b].write_all(&h.to_le_bytes())?;
+                                p_w[b].write_all(&(r as u32).to_le_bytes())?;
+                            }
+                        }
+                    }
+                    for w in &mut p_w {
+                        w.flush()?;
+                    }
+                    drop(p_w);
+                    emit_radix_postings(
+                        &p_paths,
+                        *max_block_size,
+                        key_start,
+                        &mut b_keys_w,
+                        &mut b_fence_w,
+                        &mut b_off_w,
+                        &mut b_recs_w,
+                        &mut b_keys_len,
+                        &mut b_fence_len,
+                        &mut b_recs_len,
+                    )?;
+                }
+            }
+            BlockingRule::SortedNeighborhood { .. } => {}
+        }
+        block_pass_ranges.push(key_start);
+        block_pass_ranges.push(b_keys_len);
+        block_fence_ranges.push(fence_start);
+        block_fence_ranges.push(b_fence_len);
+    }
+    b_keys_w.flush()?;
+    b_fence_w.flush()?;
+    b_off_w.flush()?;
+    b_recs_w.flush()?;
+    drop(b_keys_w);
+    drop(b_fence_w);
+    drop(b_off_w);
+    drop(b_recs_w);
+
+    // 2. Build SNM sorted-key range index sections via external merge-sort
+    let snm_blob_path = idx_dir.path.join("snm_blob.bin");
+    let snm_off_path = idx_dir.path.join("snm_off.bin");
+    let snm_recs_path = idx_dir.path.join("snm_recs.bin");
+    let mut snm_blob_w = BufWriter::with_capacity(64 * 1024, File::create(&snm_blob_path)?);
+    let mut snm_off_w = BufWriter::with_capacity(64 * 1024, File::create(&snm_off_path)?);
+    let mut snm_recs_w = BufWriter::with_capacity(64 * 1024, File::create(&snm_recs_path)?);
+    snm_off_w.write_all(&0u64.to_le_bytes())?;
+    let mut snm_pass_ranges = Vec::with_capacity(model.blocking.len() * 2);
+    let mut snm_blob_bytes = 0u64;
+    let mut snm_recs_len = 0u64;
+
+    for rule in &model.blocking {
+        let start = snm_recs_len;
+        if let BlockingRule::SortedNeighborhood { column, normalizer, max_block_size, stop_tokens, .. } = rule {
+            let src = resolve_ext_field(store, column, *normalizer);
+            if !matches!(src, ExtFieldSource::Missing) {
+                let sdir = TempWorkDir::create("snmidx", spill_dir)?;
+                let run_budget = (budget_bytes / 4).max(32 * 1024);
+                let mut run_paths = Vec::new();
+                let mut run_buf: Vec<(String, u32)> = Vec::new();
+                let mut run_bytes = 0usize;
+                for r in 0..n {
+                    let rec = RecordId(r as u32);
+                    let key_opt = match src {
+                        ExtFieldSource::NormCol(ni) => {
+                            let s = store.norm(ni, rec);
+                            if s.is_empty() {
+                                None
+                            } else {
+                                let f = strip_stop_tokens(s, stop_tokens);
+                                if f.is_empty() { None } else { Some(f.into_owned()) }
+                            }
+                        }
+                        ExtFieldSource::RawCol(ri, nm) => {
+                            let s = normalize_value_cow(store.raw(rec, ri), nm);
+                            if s.is_empty() {
+                                None
+                            } else {
+                                let f = strip_stop_tokens(&s, stop_tokens);
+                                if f.is_empty() { None } else { Some(f.into_owned()) }
+                            }
+                        }
+                        ExtFieldSource::Missing => None,
+                    };
+                    if let Some(k) = key_opt {
+                        run_bytes += k.len() + 32;
+                        run_buf.push((k, r as u32));
+                        if run_bytes >= run_budget {
+                            flush_snm_idx_run(&sdir.path, &mut run_buf, &mut run_paths)?;
+                            run_bytes = 0;
+                        }
+                    }
+                }
+                flush_snm_idx_run(&sdir.path, &mut run_buf, &mut run_paths)?;
+                run_paths = reduce_snm_runs(&sdir.path, run_paths, 128)?;
+                if !run_paths.is_empty() {
+                    let mut readers: Vec<BufReader<File>> = Vec::with_capacity(run_paths.len());
+                    let mut heap: BinaryHeap<Reverse<(String, u32, usize)>> =
+                        BinaryHeap::with_capacity(run_paths.len());
+                    for (idx, rp) in run_paths.iter().enumerate() {
+                        let mut rd = BufReader::with_capacity(32 * 1024, File::open(rp)?);
+                        if let Some((k, rid)) = read_snm_entry(&mut rd)? {
+                            heap.push(Reverse((k, rid, idx)));
+                        }
+                        readers.push(rd);
+                    }
+                    let mut cur_key: Option<String> = None;
+                    let mut cur_group: Vec<u32> = Vec::new();
+                    let mut flush_g = |ck: Option<&str>, grp: &mut Vec<u32>| -> io::Result<()> {
+                        if let Some(k) = ck
+                            && !grp.is_empty()
+                            && grp.len() <= *max_block_size
+                        {
+                            for &rid in grp.iter() {
+                                snm_blob_w.write_all(k.as_bytes())?;
+                                snm_blob_bytes += k.len() as u64;
+                                snm_off_w.write_all(&snm_blob_bytes.to_le_bytes())?;
+                                snm_recs_w.write_all(&rid.to_le_bytes())?;
+                                snm_recs_len += 1;
+                            }
+                        }
+                        grp.clear();
+                        Ok(())
+                    };
+                    while let Some(Reverse((k, rid, r_idx))) = heap.pop() {
+                        if let Some((nk, nrid)) = read_snm_entry(&mut readers[r_idx])? {
+                            heap.push(Reverse((nk, nrid, r_idx)));
+                        }
+                        if cur_key.as_deref() != Some(k.as_str()) {
+                            flush_g(cur_key.as_deref(), &mut cur_group)?;
+                            cur_key = Some(k);
+                        }
+                        cur_group.push(rid);
+                    }
+                    flush_g(cur_key.as_deref(), &mut cur_group)?;
+                }
+            }
+        }
+        snm_pass_ranges.push(start);
+        snm_pass_ranges.push(snm_recs_len);
+    }
+    snm_blob_w.flush()?;
+    snm_off_w.flush()?;
+    snm_recs_w.flush()?;
+    drop(snm_blob_w);
+    drop(snm_off_w);
+    drop(snm_recs_w);
+
+    // 3. Build RecordKey sorted hash index via top-bit radix partition (bounded RAM!)
+    let kh_path = idx_dir.path.join("key_hashes.bin");
+    let ki_path = idx_dir.path.join("key_ids.bin");
+    {
+        let pdir = TempWorkDir::create("kidx", spill_dir)?;
+        let mut p_paths = Vec::with_capacity(parts);
+        let mut p_w = Vec::with_capacity(parts);
+        for p in 0..parts {
+            let pp = pdir.path.join(format!("p_{p:03}.bin"));
+            p_w.push(BufWriter::with_capacity(16 * 1024, File::create(&pp)?));
+            p_paths.push(pp);
+        }
+        for r in 0..n {
+            let h = fnv1a_64(store.record_key(RecordId(r as u32)).as_bytes());
+            let b = (h >> shift) as usize;
+            p_w[b].write_all(&h.to_le_bytes())?;
+            p_w[b].write_all(&(r as u32).to_le_bytes())?;
+        }
+        for w in &mut p_w {
+            w.flush()?;
+        }
+        drop(p_w);
+        let mut key_hash_writer = BufWriter::with_capacity(64 * 1024, File::create(&kh_path)?);
+        let mut key_id_writer = BufWriter::with_capacity(64 * 1024, File::create(&ki_path)?);
+        for pp in &p_paths {
+            let mut entries = read_u64_u32_file(pp)?;
+            entries.sort_unstable();
+            for (h, id) in entries {
+                key_hash_writer.write_all(&h.to_le_bytes())?;
+                key_id_writer.write_all(&id.to_le_bytes())?;
+            }
+        }
+        key_hash_writer.flush()?;
+        key_id_writer.flush()?;
+    }
+
+    // 4. Stream ALL 29 RMATCH01 sections directly to disk via StreamingRmatchWriter (ZERO giant Vec<u8>!)
+    let model_payload = ModelSectionPayload {
+        model: model.clone(),
+        column_names: store.column_names().to_vec(),
+        source_names: store.source_names().to_vec(),
+    };
+    let model_bytes = serde_json::to_vec(&model_payload).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let tf_legacy_bytes = encode_empty_legacy_tf_header(&out.tf_dict.col_meta, model.comparisons.len());
+    let metadata = IndexMetadata {
+        cluster_summary: out.clusters.summary.clone(),
+        blocking_stats: out.blocking_stats.clone(),
+        score_histogram: out.scored_pairs.score_histogram,
+        veto_count: out.scored_pairs.veto_count,
+    };
+    let meta_bytes = serde_json::to_vec(&metadata).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+
+    let norm_total_bytes: u64 = store.norm_cols.iter().map(DiskStringColumn::byte_len).sum();
+    let norm_slots = (model.comparisons.len() as u64).saturating_mul(n as u64);
+    let cold_total_bytes: u64 = store.raw_cols.iter().map(DiskStringColumn::byte_len).sum();
+    let cold_slots = (store.column_names().len() as u64).saturating_mul(n as u64);
+
+    let mut writer = StreamingRmatchWriter::create(out_path, dataset, n as u32, c as u32, 29)?;
+    writer.write_slice(SectionKind::ModelSection, &model_bytes)?;
+    writer.write_slice(SectionKind::TfDictSection, &tf_legacy_bytes)?;
+    writer.write_slice(SectionKind::BlockPassRanges, &block_pass_ranges)?;
+    writer.write_reader(SectionKind::BlockPostingKeys, 8, b_keys_len, &mut File::open(&b_keys_path)?)?;
+    writer.write_reader(SectionKind::BlockFenceIndex, 8, b_fence_len, &mut File::open(&b_fence_path)?)?;
+    writer.write_slice(SectionKind::BlockFenceRanges, &block_fence_ranges)?;
+    writer.write_reader(SectionKind::BlockPostingOff, 8, b_keys_len + 1, &mut File::open(&b_off_path)?)?;
+    writer.write_reader(SectionKind::BlockPostingRecs, 4, b_recs_len, &mut File::open(&b_recs_path)?)?;
+
+    writer.write_reader(
+        SectionKind::RecordKeyBlob,
+        1,
+        store.record_keys.byte_len(),
+        &mut File::open(store.record_keys.blob_path())?,
+    )?;
+    writer.write_reader(
+        SectionKind::RecordKeyOff,
+        8,
+        (n + 1) as u64,
+        &mut File::open(store.record_keys.off_path())?,
+    )?;
+    writer.write_reader(SectionKind::RecordKeyHashes, 8, n as u64, &mut File::open(&kh_path)?)?;
+    writer.write_reader(SectionKind::RecordKeyIds, 4, n as u64, &mut File::open(&ki_path)?)?;
+    writer.write_slice(SectionKind::RecordSourceIds, &store.source_ids)?;
+
+    writer.write_streamed(SectionKind::NormColBlob, 1, norm_total_bytes, |sw| {
+        let mut buf = vec![0u8; 256 * 1024];
+        for col in &store.norm_cols {
+            let mut f = File::open(col.blob_path())?;
+            loop {
+                let k = f.read(&mut buf)?;
+                if k == 0 {
+                    break;
+                }
+                sw.write_bytes(&buf[..k])?;
+            }
+        }
+        Ok(())
+    })?;
+    writer.write_streamed(SectionKind::NormColOff, 8, norm_slots + 1, |sw| {
+        let mut chunk = Vec::with_capacity(4096);
+        chunk.push(0u64);
+        let mut base = 0u64;
+        for col in &store.norm_cols {
+            for r in 0..n {
+                chunk.push(base + col.off[r + 1]);
+                if chunk.len() >= 4096 {
+                    sw.write_pod(&chunk)?;
+                    chunk.clear();
+                }
+            }
+            base += col.byte_len();
+        }
+        if !chunk.is_empty() {
+            sw.write_pod(&chunk)?;
+        }
+        Ok(())
+    })?;
+
+    writer.write_slice(SectionKind::RecordToCluster, &out.clusters.record_to_cluster)?;
+    writer.write_slice(SectionKind::ClusterOff, &out.clusters.cluster_off)?;
+    writer.write_slice(SectionKind::ClusterMembers, &out.clusters.cluster_members)?;
+    writer.write_slice(SectionKind::ClusterConfidence, &out.clusters.cluster_confidence)?;
+
+    writer.write_streamed(SectionKind::ColdAttrBlob, 1, cold_total_bytes, |sw| {
+        let mut buf = vec![0u8; 256 * 1024];
+        for col in &store.raw_cols {
+            let mut f = File::open(col.blob_path())?;
+            loop {
+                let k = f.read(&mut buf)?;
+                if k == 0 {
+                    break;
+                }
+                sw.write_bytes(&buf[..k])?;
+            }
+        }
+        Ok(())
+    })?;
+    writer.write_streamed(SectionKind::ColdAttrOff, 8, cold_slots + 1, |sw| {
+        let mut chunk = Vec::with_capacity(4096);
+        chunk.push(0u64);
+        let mut base = 0u64;
+        for col in &store.raw_cols {
+            for r in 0..n {
+                chunk.push(base + col.off[r + 1]);
+                if chunk.len() >= 4096 {
+                    sw.write_pod(&chunk)?;
+                    chunk.clear();
+                }
+            }
+            base += col.byte_len();
+        }
+        if !chunk.is_empty() {
+            sw.write_pod(&chunk)?;
+        }
+        Ok(())
+    })?;
+
+    writer.write_slice(SectionKind::SnmPassRanges, &snm_pass_ranges)?;
+    writer.write_reader(SectionKind::SnmKeyBlob, 1, snm_blob_bytes, &mut File::open(&snm_blob_path)?)?;
+    writer.write_reader(SectionKind::SnmKeyOff, 8, snm_recs_len + 1, &mut File::open(&snm_off_path)?)?;
+    writer.write_reader(SectionKind::SnmRecs, 4, snm_recs_len, &mut File::open(&snm_recs_path)?)?;
+    writer.write_slice(SectionKind::MetadataJson, &meta_bytes)?;
+    writer.write_slice(SectionKind::TfColMeta, &out.tf_dict.col_meta)?;
+    writer.write_slice(SectionKind::TfHashes, &out.tf_dict.hashes)?;
+    writer.write_slice(SectionKind::TfCounts, &out.tf_dict.counts)?;
+
+    writer.finish()
+}
+
+fn flush_snm_idx_run(dir: &Path, buf: &mut Vec<(String, u32)>, paths: &mut Vec<PathBuf>) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    buf.sort_unstable();
+    let rp = dir.join(format!("r_{:05}.bin", paths.len()));
+    let mut w = BufWriter::with_capacity(64 * 1024, File::create(&rp)?);
+    for (k, rid) in buf.iter() {
+        let kb = k.as_bytes();
+        w.write_all(&(kb.len() as u32).to_le_bytes())?;
+        w.write_all(kb)?;
+        w.write_all(&rid.to_le_bytes())?;
+    }
+    w.flush()?;
+    paths.push(rp);
+    buf.clear();
+    Ok(())
+}
+
+fn read_u64_u32_file(path: &Path) -> io::Result<Vec<(u64, u32)>> {
+    let f = File::open(path)?;
+    let byte_len = f.metadata()?.len() as usize;
+    let mut out = Vec::with_capacity(byte_len / 12);
+    let mut r = BufReader::with_capacity(64 * 1024, f);
+    let mut buf = [0u8; 12];
+    loop {
+        match r.read_exact(&mut buf) {
+            Ok(()) => {
+                let h = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                let id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                out.push((h, id));
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_radix_postings(
+    p_paths: &[PathBuf],
+    max_block_size: usize,
+    key_start: u64,
+    b_keys_w: &mut BufWriter<File>,
+    b_fence_w: &mut BufWriter<File>,
+    b_off_w: &mut BufWriter<File>,
+    b_recs_w: &mut BufWriter<File>,
+    b_keys_len: &mut u64,
+    b_fence_len: &mut u64,
+    b_recs_len: &mut u64,
+) -> io::Result<()> {
+    for pp in p_paths {
+        let mut entries = read_u64_u32_file(pp)?;
+        entries.sort_unstable();
+        entries.dedup();
+        let mut i = 0usize;
+        while i < entries.len() {
+            let key = entries[i].0;
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == key {
+                j += 1;
+            }
+            if j - i <= max_block_size {
+                let local_key_idx = (*b_keys_len - key_start) as usize;
+                if local_key_idx.is_multiple_of(BLOCK_FENCE_STRIDE) {
+                    b_fence_w.write_all(&key.to_le_bytes())?;
+                    *b_fence_len += 1;
+                }
+                b_keys_w.write_all(&key.to_le_bytes())?;
+                *b_keys_len += 1;
+                for &(_, rid) in &entries[i..j] {
+                    b_recs_w.write_all(&rid.to_le_bytes())?;
+                    *b_recs_len += 1;
+                }
+                b_off_w.write_all(&b_recs_len.to_le_bytes())?;
+            }
+            i = j;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{RmatchIndex, VerifyMode};
+    use crate::pipeline::{RunOptions, evaluate_cluster_accuracy, generate_synthetic_kz_dataset, run_resolution};
+
+    #[test]
+    fn external_pipeline_matches_in_memory_and_streams_valid_rmatch01() {
+        let (table, truth) = generate_synthetic_kz_dataset(500, 42);
+        let model = ModelSpec::default_person_kz();
+
+        // In-memory baseline
+        let mem = run_resolution(&table, &model, &RunOptions::default()).expect("in-mem resolution");
+        let mem_acc = evaluate_cluster_accuracy(&mem.clusters, &truth);
+
+        // Stream identical rows into disk-backed ExternalRecordStore
+        let mut builder = ExternalRecordStoreBuilder::create(table.column_names().to_vec(), &model, None).unwrap();
+        let src_map: Vec<SourceId> = table.source_names().iter().map(|s| builder.intern_source(s)).collect();
+        let mut vals = vec![""; table.column_names().len()];
+        for r in 0..table.len() {
+            let rid = RecordId(r as u32);
+            for (ci, slot) in vals.iter_mut().enumerate() {
+                *slot = table.get(rid, ci);
+            }
+            let sid = src_map[table.source_id(rid).0 as usize];
+            builder.push_row(table.record_key(rid), sid, &vals).unwrap();
+        }
+        let store = builder.finish().unwrap();
+
+        let ext = run_external_resolution(
+            &store,
+            &model,
+            &ExternalRunOptions { memory_budget_mb: 16, spill_dir: None, threads: Some(4) },
+        )
+        .expect("external resolution");
+
+        assert_eq!(ext.blocking_stats.total_pairs_emitted, mem.blocking_stats.total_pairs_emitted);
+        assert_eq!(ext.clusters.summary.cluster_count, mem.clusters.summary.cluster_count);
+        assert_eq!(ext.clusters.summary.multi_record_clusters, mem.clusters.summary.multi_record_clusters);
+
+        // Verify cluster accuracy is identical
+        let mut truth_counts: FastMap<u32, u64> = FastMap::default();
+        let mut pred_counts: FastMap<u32, u64> = FastMap::default();
+        let mut pair_counts: FastMap<(u32, u32), u64> = FastMap::default();
+        for i in 0..truth.len() {
+            let t = truth[i];
+            let p = ext.clusters.record_to_cluster[i];
+            *truth_counts.entry(t).or_insert(0) += 1;
+            *pred_counts.entry(p).or_insert(0) += 1;
+            *pair_counts.entry((t, p)).or_insert(0) += 1;
+        }
+        let c2 = |k: u64| k.saturating_mul(k.saturating_sub(1)) / 2;
+        let tp: u64 = pair_counts.values().copied().map(c2).sum();
+        assert_eq!(tp, mem_acc.true_positives);
+
+        // Verify streaming golden records
+        let mut golden_cnt = 0usize;
+        stream_golden_records(&store, &ext.clusters, &model.survivorship, |_| {
+            golden_cnt += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(golden_cnt, ext.clusters.cluster_count());
+
+        // Verify streaming RMATCH01 writer produces a CRC32C-verified zero-copy POD TF index!
+        let out_dir = TempWorkDir::create("extidx_test", None).unwrap();
+        let idx_path = out_dir.path.join("streamed.rmatch");
+        let bytes_written =
+            write_rmatch01_streaming(&idx_path, "ext_kz", &store, &model, &ext, 16, None).expect("stream RMATCH01");
+        assert!(bytes_written > 0);
+
+        let loaded = RmatchIndex::open(&idx_path, VerifyMode::Full).expect("open streamed RMATCH01");
+        assert_eq!(loaded.record_count(), table.len());
+        assert_eq!(loaded.cluster_count(), ext.clusters.cluster_count());
+        assert!(
+            loaded.tf_table.per_comparison.is_empty(),
+            "new index must use zero-copy POD TF with zero heap FastMap"
+        );
+        assert!(loaded.tf_col(1).is_some(), "POD TF col 1 must be mapped zero-copy");
+
+        // Test warm_hybrid & group_by_cluster
+        loaded.warm_hybrid();
+        let q = table.row_map(RecordId(0));
+        let resp_all = loaded.match_record_grouped(&q, 10, 0.5, false);
+        let resp_grouped = loaded.match_record_grouped(&q, 10, 0.5, true);
+        assert!(!resp_all.hits.is_empty());
+        assert!(!resp_grouped.hits.is_empty());
+        let mut seen_cids = FastSet::default();
+        for h in &resp_grouped.hits {
+            assert!(seen_cids.insert(h.cluster_id), "group_by_cluster must emit each cluster at most once");
+        }
+
+        // Test open_shared zero-copy over Arc<[u8]>
+        let raw_bytes: Arc<[u8]> = fs::read(&idx_path).unwrap().into();
+        let shared_idx = RmatchIndex::open_shared(raw_bytes, VerifyMode::Full).expect("open_shared");
+        assert_eq!(shared_idx.record_count(), loaded.record_count());
+        assert_eq!(shared_idx.match_record(&q, 5, 0.5).hits.len(), loaded.match_record(&q, 5, 0.5).hits.len());
+    }
+
+    #[test]
+    fn external_pipeline_edge_cases_and_all_blocking_kinds_match_in_memory() {
+        let mut model = ModelSpec::default_person_kz();
+        // Exercise Equi + SortedNeighborhood + MinHashLsh + stop_tokens together in external mode
+        model.blocking.push(BlockingRule::SortedNeighborhood {
+            name: "snm_name".into(),
+            column: "name".into(),
+            normalizer: NormalizeMode::KzRuLat,
+            window: 4,
+            max_block_size: 200,
+            stop_tokens: vec!["mr".into()],
+        });
+        model.blocking.push(BlockingRule::MinHashLsh {
+            name: "lsh_name".into(),
+            column: "name".into(),
+            normalizer: NormalizeMode::KzRuLat,
+            num_hashes: 16,
+            bands: 4,
+            shingle_k: 3,
+            max_block_size: 200,
+            stop_tokens: vec!["mr".into()],
+        });
+
+        // 1. Empty (0 rows) and single-record (1 row) edge cases + streaming RMATCH01
+        for count in [0usize, 1usize] {
+            let mut b = ExternalRecordStoreBuilder::create(
+                vec!["name".into(), "iin_bin".into(), "dob".into(), "phone".into(), "city".into()],
+                &model,
+                None,
+            )
+            .unwrap();
+            let s = b.intern_source("crm");
+            if count == 1 {
+                b.push_row("only_one", s, &["Nurlan Akhmetov", "", "1990-05-14", "+77015551234", "Astana"]).unwrap();
+            }
+            let st = b.finish().unwrap();
+            let out = run_external_resolution(&st, &model, &ExternalRunOptions::default()).unwrap();
+            assert_eq!(out.clusters.cluster_count(), count);
+            let tmp = TempWorkDir::create("ext_edge_idx", None).unwrap();
+            let p = tmp.path.join(format!("edge_{count}.rmatch"));
+            write_rmatch01_streaming(&p, "edge", &st, &model, &out, 16, None).unwrap();
+            let opened = RmatchIndex::open(&p, VerifyMode::Full).unwrap();
+            assert_eq!(opened.record_count(), count);
+            assert_eq!(opened.cluster_count(), count);
+        }
+
+        // 2. Multi-pass Equi + SNM + LSH canonical dedup parity with in-memory run_resolution
+        let (table, _) = generate_synthetic_kz_dataset(120, 7);
+        let mem = run_resolution(&table, &model, &RunOptions::default()).unwrap();
+        let mut b = ExternalRecordStoreBuilder::create(table.column_names().to_vec(), &model, None).unwrap();
+        let src_map: Vec<SourceId> = table.source_names().iter().map(|s| b.intern_source(s)).collect();
+        let mut vals = vec![""; table.column_names().len()];
+        for r in 0..table.len() {
+            let rid = RecordId(r as u32);
+            for (ci, slot) in vals.iter_mut().enumerate() {
+                *slot = table.get(rid, ci);
+            }
+            b.push_row(table.record_key(rid), src_map[table.source_id(rid).0 as usize], &vals).unwrap();
+        }
+        let store = b.finish().unwrap();
+        let ext = run_external_resolution(
+            &store,
+            &model,
+            &ExternalRunOptions { memory_budget_mb: 16, spill_dir: None, threads: Some(2) },
+        )
+        .unwrap();
+        assert_eq!(ext.blocking_stats.total_pairs_emitted, mem.blocking_stats.total_pairs_emitted);
+        assert_eq!(ext.clusters.summary.cluster_count, mem.clusters.summary.cluster_count);
+    }
+}

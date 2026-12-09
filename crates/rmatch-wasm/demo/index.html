@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rmatch WASM — Zero-Trust Browser CSV Deduplicator</title>
+<style>
+:root {
+  --bg:#0d1117; --surface:#161b22; --surface2:#1f2630; --border:#30363d;
+  --text:#e6edf3; --muted:#8b949e; --accent:#ff5a1f; --green:#3fb950; --red:#f85149;
+}
+* { box-sizing:border-box; }
+body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+header { background:var(--surface); border-bottom:1px solid var(--border); padding:18px 26px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+header h1 { margin:0; font-size:19px; }
+.shield { background:rgba(63,185,80,0.16); color:var(--green); border:1px solid rgba(63,185,80,0.4); border-radius:999px; padding:4px 12px; font-size:12px; font-weight:600; }
+main { max-width:1200px; margin:0 auto; padding:22px 26px 60px; }
+.panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:18px; }
+textarea { width:100%; min-height:170px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+.controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:12px; }
+button { background:var(--accent); color:#fff; border:none; border-radius:6px; padding:9px 16px; font-weight:600; cursor:pointer; }
+button.secondary { background:var(--surface2); border:1px solid var(--border); color:var(--text); }
+.kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin:16px 0; }
+.kpi { background:var(--surface2); border:1px solid var(--border); border-radius:8px; padding:12px; }
+.kpi .l { font-size:11px; color:var(--muted); text-transform:uppercase; }
+.kpi .v { font-size:22px; font-weight:700; margin-top:4px; }
+table { width:100%; border-collapse:collapse; font-size:12px; }
+th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--border); }
+th { color:var(--muted); }
+.muted { color:var(--muted); font-size:12px; }
+.mono { font-family:ui-monospace,Consolas,monospace; }
+.drop-active { border-color:var(--accent) !important; box-shadow:0 0 0 2px rgba(255,90,31,0.28); }
+.wf-card { background:var(--surface2); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; }
+.wf-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+.wf-row { display:grid; grid-template-columns:110px 1fr 180px 64px; gap:8px; align-items:center; padding:3px 0; font-size:12px; border-top:1px solid rgba(48,54,61,0.6); }
+.bar-track { position:relative; height:12px; background:rgba(255,255,255,0.06); border-radius:3px; overflow:hidden; }
+.bar-mid { position:absolute; left:50%; top:0; bottom:0; width:1px; background:var(--border); }
+.bar-pos { position:absolute; left:50%; top:1px; bottom:1px; background:var(--green); }
+.bar-neg { position:absolute; right:50%; top:1px; bottom:1px; background:var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <h1>rmatch WASM — Client-Side Entity Resolution</h1>
+  <span class="shield">100% Local WebAssembly · 0 Bytes Sent to Server</span>
+</header>
+<main>
+  <section class="panel">
+    <h2 style="margin-top:0;font-size:15px">1. Paste or Drop CSV (PII stays strictly in browser memory)</h2>
+    <textarea id="csvInput">id,name,iin_bin,dob,phone,city
+r1,Нұрлан Ахметов,900514300121,1990-05-14,+7 (701) 555-12-34,Астана
+r2,Nurlan Akhmetov,,14.05.1990,87015551234,Astana
+r3,АХМЕТОВ НҰРЛАН ҚАЙРАТҰЛЫ,900514300121,1990-05-14,,Астана
+r4,"ТОО ""Астана-Строй""",200140023023,,+7 7172 55 00 11,Астана
+r5,ZHSHS ASTANA STROY LLP,200140023023,,87172550011,Astana
+r6,Әлия Серікова,880220400551,1988-02-20,+7 702 111 22 33,Алматы
+r7,Aliya Serikova,880220400551,20.02.1988,87021112233,Almaty</textarea>
+    <div class="controls">
+      <input type="file" id="fileInput" accept=".csv,.txt">
+      <label class="muted"><input type="checkbox" id="chkEm"> Run Multi-Pass EM</label>
+      <button id="btnRun" type="button">Deduplicate Locally (WASM)</button>
+      <button id="btnDownload" class="secondary" type="button" disabled>Download Golden CSV</button>
+    </div>
+    <p id="status" class="muted" style="margin-top:10px">Loading WebAssembly module…</p>
+  </section>
+
+  <section id="results" class="panel" style="display:none">
+    <h2 style="margin-top:0;font-size:15px">2. Resolved Entities & Waterfall Explanations</h2>
+    <div id="kpis" class="kpis"></div>
+    <div id="clustersOut"></div>
+    <h3 style="margin:18px 0 10px;font-size:14px">Waterfall Explainability (Sample Pairs)</h3>
+    <div id="waterfallsOut"></div>
+  </section>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

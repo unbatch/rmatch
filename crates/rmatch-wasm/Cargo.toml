@@ -1,0 +1,24 @@
+[package]
+name = "rmatch-wasm"
+description = "WebAssembly bindings (wasm-bindgen) for zero-trust client-side browser CSV deduplication and RMATCH01 matching"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["entity-resolution", "wasm", "deduplication", "fellegi-sunter", "privacy"]
+categories = ["wasm", "algorithms", "data-structures"]
+exclude = ["demo/"]
+
+[lib]
+name = "rmatch_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rmatch-core = { workspace = true, default-features = false }
+serde_json = { workspace = true }
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

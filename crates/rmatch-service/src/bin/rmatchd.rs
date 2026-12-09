@@ -1,0 +1,333 @@
+//! `rmatchd`: production read-only real-time HTTP/1.1 entity matching daemon, Explorer UI,
+//! Prometheus metrics, OpenAPI 3.1, Bearer auth, atomic hot-reload, and MCP 2025-03-26 endpoint.
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rmatch_core::index::{RmatchIndex, VerifyMode};
+use rmatch_service::{ServiceConfig, ServiceOptions, WarmMode, build_router_with_options, validate_origin_entry};
+use tokio::net::TcpListener;
+
+const USAGE: &str = "\
+rmatchd — Production Real-Time Entity Resolution Daemon (HTTP/1.1 + Explorer UI + MCP 2025-03-26)
+
+USAGE:
+  rmatchd --index <INDEX.rmatch> [OPTIONS]
+  rmatchd --config <rmatchd.toml> [OPTIONS]
+
+OPTIONS:
+  --config <FILE>          Load declarative rmatchd.toml configuration (CLI flags override file)
+  --index <FILE>           Path to RMATCH01 binary index
+  --snapshot-dir <DIR>     Allowed root directory for POST /admin/reload (default: index parent dir)
+  --bind <ADDR>            Bind address (default: 127.0.0.1:8090 or RMATCH_BIND)
+  --api-key <TOKEN>        Require constant-time Bearer token on /v1/*, /mcp, /metrics (or RMATCH_API_KEY)
+  --admin-api-key <TOKEN>  Dedicated Bearer token required for /admin/* endpoints (or RMATCH_ADMIN_API_KEY)
+  --public-metrics         Allow unauthenticated GET /metrics even when --api-key is set
+  --allowed-origin <URL>   Allowlisted browser Origin (repeatable, e.g. https://ui.example.com)
+  --verify                 Full CRC32C section verification on open & hot-reload
+  --trusted-open           Header-only CRC32C verification (<1 ms open for trusted snapshots)
+  --warm-hybrid            Advise MADV_RANDOM on cold blobs + prefault hot fence/TF headers (default)
+  --warm                   Prefault all hot index arrays into RAM
+  --no-warm                Leave OS page cache completely lazy
+  --max-concurrency <N>    Max concurrent blocking query workers
+  --max-batch-size <N>     Max records per POST /v1/match/batch request (default: 1000)
+  -h, --help               Print help
+  -V, --version            Print version
+
+ENVIRONMENT:
+  RMATCH_BIND              Default bind address when --bind and config are omitted
+  RMATCH_API_KEY           Default read/query Bearer API key when --api-key and config are omitted
+  RMATCH_ADMIN_API_KEY     Default admin Bearer API key when --admin-api-key and config are omitted
+  RMATCH_SNAPSHOT_DIR      Default allowed root directory for /admin/reload
+";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("rmatchd {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    // Pass 1: parse CLI flags properly (tracking value-taking flags so a flag value like `--api-key --config`
+    // is never misread as `--config`) to locate optional `--config <rmatchd.toml>`.
+    let mut config_path: Option<PathBuf> = None;
+    {
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--config" => {
+                    if i + 1 >= args.len() {
+                        eprintln!("error: flag '--config' requires a value");
+                        return ExitCode::FAILURE;
+                    }
+                    config_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--index" | "--snapshot-dir" | "--bind" | "--api-key" | "--admin-api-key" | "--allowed-origin"
+                | "--max-concurrency" | "--max-batch-size" => {
+                    if i + 1 >= args.len() {
+                        eprintln!("error: flag '{}' requires a value", args[i]);
+                        return ExitCode::FAILURE;
+                    }
+                    i += 2;
+                }
+                "--public-metrics" | "--verify" | "--trusted-open" | "--warm" | "--warm-hybrid" | "--no-warm" => {
+                    i += 1;
+                }
+                other => {
+                    eprintln!("unknown argument: {other}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    // Precedence: built-in defaults < env vars (RMATCH_BIND / RMATCH_API_KEY) < rmatchd.toml < CLI flags.
+    // Crucially, if `rmatchd.toml` omits `api_key` or `bind`, env vars remain active (never silently disabled!).
+    let mut cfg = ServiceConfig::default();
+    let mut config_set_bind = false;
+    if let Some(ref cp) = config_path {
+        let raw = match std::fs::read_to_string(cp) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading {}: {e}", cp.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Ok(tbl) = raw.parse::<toml::Table>() {
+            config_set_bind = tbl.contains_key("bind");
+        }
+        match ServiceConfig::from_toml_path(cp) {
+            Ok(file_cfg) => cfg = file_cfg,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if !config_set_bind
+        && let Ok(env_bind) = env::var("RMATCH_BIND")
+        && !env_bind.trim().is_empty()
+    {
+        cfg.bind = env_bind;
+    }
+    if cfg.api_key.as_ref().is_none_or(|k| k.trim().is_empty())
+        && let Ok(env_key) = env::var("RMATCH_API_KEY")
+        && !env_key.trim().is_empty()
+    {
+        cfg.api_key = Some(env_key);
+    }
+    if cfg.admin_api_key.as_ref().is_none_or(|k| k.trim().is_empty())
+        && let Ok(env_admin) = env::var("RMATCH_ADMIN_API_KEY")
+        && !env_admin.trim().is_empty()
+    {
+        cfg.admin_api_key = Some(env_admin);
+    }
+    if cfg.snapshot_dir.is_none()
+        && let Ok(env_dir) = env::var("RMATCH_SNAPSHOT_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        cfg.snapshot_dir = Some(PathBuf::from(env_dir));
+    }
+
+    let mut verify = match cfg.parsed_verify_mode() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut warm_mode = cfg.warm_mode;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" if i + 1 < args.len() => {
+                i += 2;
+            }
+            "--index" if i + 1 < args.len() => {
+                cfg.index = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--snapshot-dir" if i + 1 < args.len() => {
+                cfg.snapshot_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--bind" if i + 1 < args.len() => {
+                cfg.bind = args[i + 1].clone();
+                i += 2;
+            }
+            "--api-key" if i + 1 < args.len() => {
+                if args[i + 1].trim().is_empty() {
+                    eprintln!("error: --api-key must not be empty or whitespace-only");
+                    return ExitCode::FAILURE;
+                }
+                cfg.api_key = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--admin-api-key" if i + 1 < args.len() => {
+                if args[i + 1].trim().is_empty() {
+                    eprintln!("error: --admin-api-key must not be empty or whitespace-only");
+                    return ExitCode::FAILURE;
+                }
+                cfg.admin_api_key = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--allowed-origin" if i + 1 < args.len() => {
+                cfg.allowed_origins.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--public-metrics" => {
+                cfg.public_metrics = true;
+                i += 1;
+            }
+            "--max-concurrency" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    cfg.max_concurrency = Some(n);
+                    i += 2;
+                } else {
+                    eprintln!("error: invalid integer for --max-concurrency: {}", args[i + 1]);
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--max-batch-size" if i + 1 < args.len() => match args[i + 1].parse::<usize>() {
+                Ok(n) if n > 0 => {
+                    cfg.max_batch_size = n;
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("error: invalid positive integer for --max-batch-size: {}", args[i + 1]);
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--verify" => {
+                verify = VerifyMode::Full;
+                i += 1;
+            }
+            "--trusted-open" => {
+                verify = VerifyMode::HeaderOnly;
+                i += 1;
+            }
+            "--warm" => {
+                warm_mode = WarmMode::Full;
+                i += 1;
+            }
+            "--warm-hybrid" => {
+                warm_mode = WarmMode::Hybrid;
+                i += 1;
+            }
+            "--no-warm" => {
+                warm_mode = WarmMode::None;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    for origin in &cfg.allowed_origins {
+        if !validate_origin_entry(origin) {
+            eprintln!(
+                "error: invalid allowed_origin '{origin}': expected http(s)://host[:port] without path, query, or userinfo"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let Some(path) = cfg.index.clone() else {
+        eprintln!("error: missing required --index <INDEX.rmatch> (or index in --config)");
+        return ExitCode::FAILURE;
+    };
+
+    let t0 = Instant::now();
+    let idx = match RmatchIndex::open(&path, verify) {
+        Ok(idx) => {
+            warm_mode.apply(&idx);
+            Arc::new(idx)
+        }
+        Err(e) => {
+            eprintln!("error opening {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let listener = match TcpListener::bind(&cfg.bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error binding {}: {e}", cfg.bind);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let has_api = cfg.api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+    let has_admin = cfg.admin_api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+    let auth_label = match (has_api, has_admin) {
+        (true, true) => "bearer+admin",
+        (true, false) => "bearer-auth",
+        (false, true) => "admin-only",
+        (false, false) => "open",
+    };
+    println!(
+        "rmatchd listening on http://{} | index={} ({} records, {} clusters, opened in {open_ms:.2} ms, warm={warm_mode:?}, auth={auth_label})",
+        cfg.bind,
+        path.display(),
+        idx.record_count(),
+        idx.cluster_count(),
+    );
+    println!("  Explorer UI:  http://{}/", cfg.bind);
+    println!("  Match API:    POST http://{}/v1/match (+ /v1/match/batch)", cfg.bind);
+    println!("  OpenAPI 3.1:  GET  http://{}/openapi.json", cfg.bind);
+    println!("  Metrics:      GET  http://{}/metrics", cfg.bind);
+    println!("  MCP endpoint: POST http://{}/mcp (2025-03-26)", cfg.bind);
+
+    let app = build_router_with_options(
+        idx,
+        ServiceOptions {
+            index_path: Some(path),
+            snapshot_dir: cfg.snapshot_dir,
+            verify_mode: verify,
+            warm_mode,
+            api_key: cfg.api_key,
+            admin_api_key: cfg.admin_api_key,
+            public_metrics: cfg.public_metrics,
+            allowed_origins: cfg.allowed_origins,
+            max_concurrency: cfg.max_concurrency,
+            max_batch_size: cfg.max_batch_size,
+        },
+    );
+    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await {
+        eprintln!("server error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}

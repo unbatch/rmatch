@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Tag & Release Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: |
+            . -> target
+            crates/rmatch-py -> target
+      - name: Verify tag matches workspace, Python manifests, and CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          python3 scripts/release_meta.py --tag "${TAG}" --verify
+      - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path crates/rmatch-py/Cargo.toml -- --check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rmatch-core --no-default-features --all-targets -- -D warnings
+      - env:
+          PYO3_NO_PYTHON: "1"
+        run: cargo clippy --manifest-path crates/rmatch-py/Cargo.toml --locked --features pyo3/extension-module --all-targets -- -D warnings
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: crates/rmatch-py/Cargo.toml
+      - run: cargo test --locked --release --workspace
+      - run: cargo test --locked --release -p rmatch-core --no-default-features
+
+  build:
+    name: Build (${{ matrix.target_label }})
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            ffi_lib: librmatch_ffi.so
+          - os: ubuntu-24.04-arm
+            target_label: linux-arm64
+            ffi_lib: librmatch_ffi.so
+          - os: macos-latest
+            target_label: macos-arm64
+            ffi_lib: librmatch_ffi.dylib
+          - os: windows-latest
+            target_label: windows-x86_64
+            ffi_lib: rmatch_ffi.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build release binaries & C-ABI library
+        shell: bash
+        run: |
+          cargo build --locked --release -p rmatch-cli -p rmatch-service -p rmatch-ffi
+      - name: Smoke-test and package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            REF_LABEL="${GITHUB_REF_NAME//\//-}"
+          else
+            REF_LABEL="${GITHUB_SHA::12}"
+          fi
+          ARCHIVE="rmatch-${REF_LABEL}-${{ matrix.target_label }}.tar.gz"
+          mkdir -p dist/stage
+          cp "target/release/rmatch" "target/release/rmatchd" "target/release/rmatch-mcp" "target/release/${{ matrix.ffi_lib }}" crates/rmatch-ffi/include/rmatch.h dist/stage/
+          ./dist/stage/rmatch --version
+          ./dist/stage/rmatchd --version
+          ./dist/stage/rmatch-mcp --version
+          cp README.md LICENSE dist/stage/
+          tar -C dist/stage -czf "dist/${ARCHIVE}" .
+          rm -rf dist/stage
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+          cat "dist/${ARCHIVE}.sha256"
+      - name: Smoke-test and package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $refLabel = $env:GITHUB_REF_NAME -replace '/', '-'
+          } else {
+            $refLabel = $env:GITHUB_SHA.Substring(0, 12)
+          }
+          $archive = "rmatch-$refLabel-${{ matrix.target_label }}.zip"
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/rmatch.exe, target/release/rmatchd.exe, target/release/rmatch-mcp.exe, target/release/rmatch_ffi.dll, crates/rmatch-ffi/include/rmatch.h dist/stage/
+          ./dist/stage/rmatch.exe --version
+          ./dist/stage/rmatchd.exe --version
+          ./dist/stage/rmatch-mcp.exe --version
+          Copy-Item README.md, LICENSE dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/$archive" -Force
+          Remove-Item -Recurse -Force dist/stage
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$archive").Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Resolve-Path dist) "$archive.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $archive`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content "dist/$archive.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target_label }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS and release notes
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cat release-assets/*.sha256 | tr -d '\r' | sort -k2 > release-assets/SHA256SUMS
+          rm -f release-assets/*.sha256
+          cat release-assets/SHA256SUMS
+          python3 scripts/release_meta.py --tag "${TAG}" --verify --sums release-assets/SHA256SUMS --out release-notes.md
+          cat release-notes.md
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAG=()
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "rmatch ${TAG}" --notes-file release-notes.md "${PRERELEASE_FLAG[@]}"
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* --title "rmatch ${TAG}" --notes-file release-notes.md "${PRERELEASE_FLAG[@]}"
+          fi
+      - name: Notify unbatch/site to rebuild docs
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not set; skipping unbatch/site docs dispatch for ${TAG}"
+            exit 0
+          fi
+          PAYLOAD=$(jq -nc --arg ref "${TAG}" '{"event_type":"docs-updated","client_payload":{"product":"rmatch","ref":$ref}}')
+          if ! curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/unbatch/site/dispatches \
+            -d "${PAYLOAD}"; then
+            echo "::warning::Failed to dispatch docs rebuild to unbatch/site for ${TAG}; daily site build will pick it up"
+          fi

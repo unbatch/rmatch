@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rmatch-core",
+    "crates/rmatch-io",
+    "crates/rmatch-cli",
+    "crates/rmatch-service",
+    "crates/rmatch-ffi",
+    "crates/rmatch-wasm",
+]
+exclude = ["crates/rmatch-py", "fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/unbatch/rmatch"
+keywords = ["entity-resolution", "record-linkage", "fellegi-sunter", "deduplication", "mmap"]
+categories = ["algorithms", "data-structures", "database-implementations"]
+
+[workspace.dependencies]
+rmatch-core = { version = "0.1.0", path = "crates/rmatch-core", default-features = false }
+rmatch-io = { version = "0.1.0", path = "crates/rmatch-io" }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = "1.0.157"
+toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde", "std"] }
+memmap2 = "0.9"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs", "lz4", "zstd"] }
+arrow-array = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_arguments = "allow"
+many_single_char_names = "allow"
+struct_excessive_bools = "allow"
+assert_is_empty = "allow"
+doc_markdown = "allow"
+implicit_hasher = "allow"
+too_many_lines = "allow"

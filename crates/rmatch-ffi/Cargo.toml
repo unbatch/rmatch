@@ -1,0 +1,22 @@
+[package]
+name = "rmatch-ffi"
+description = "Flat purego/cgo-ready C-ABI bindings over rmatch-core RMATCH01 indexes and normalizers"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["entity-resolution", "ffi", "c-abi", "mmap", "fellegi-sunter"]
+categories = ["api-bindings", "algorithms", "data-structures"]
+
+[lib]
+name = "rmatch_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rmatch-core = { workspace = true, features = ["mmap"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

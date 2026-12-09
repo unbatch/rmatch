@@ -1,0 +1,23 @@
+[package]
+name = "rmatch-cli"
+description = "Zero-bloat CLI for training, deduplicating, linking, indexing (RMATCH01), exporting RGRAPH01, explaining, reporting, and benchmarking entity resolution pipelines"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "algorithms", "database-implementations"]
+
+[[bin]]
+name = "rmatch"
+path = "src/main.rs"
+
+[dependencies]
+rmatch-core = { workspace = true, features = ["mmap"] }
+rmatch-io = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

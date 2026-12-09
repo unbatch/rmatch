@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rmatchd — Real-Time Entity Resolution & Waterfall Explorer</title>
+<style>
+:root {
+  --bg:#0d1117; --surface:#161b22; --surface2:#1f2630; --border:#30363d;
+  --text:#e6edf3; --muted:#8b949e; --accent:#ff5a1f; --green:#3fb950; --red:#f85149; --amber:#d29922; --blue:#58a6ff;
+}
+* { box-sizing:border-box; }
+body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+header { background:var(--surface); border-bottom:1px solid var(--border); padding:16px 24px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+header h1 { margin:0; font-size:18px; display:flex; align-items:center; gap:10px; }
+.dot { width:10px; height:10px; border-radius:50%; background:var(--green); display:inline-block; }
+.meta-pill { font-size:12px; color:var(--muted); background:var(--surface2); border:1px solid var(--border); padding:4px 10px; border-radius:999px; }
+main { max-width:1320px; margin:0 auto; padding:20px 24px 60px; display:grid; grid-template-columns:410px 1fr; gap:20px; }
+@media (max-width:960px) { main { grid-template-columns:1fr; } }
+.panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:18px; }
+h2 { margin:0 0 12px; font-size:15px; font-weight:600; }
+label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+input, textarea { width:100%; background:var(--bg); border:1px solid var(--border); color:var(--text); border-radius:6px; padding:8px 10px; font-size:13px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+textarea { min-height:130px; resize:vertical; }
+.row-inline { display:flex; gap:10px; align-items:flex-end; margin-top:10px; }
+button { background:var(--accent); color:#fff; border:none; border-radius:6px; padding:9px 16px; font-weight:600; font-size:13px; cursor:pointer; }
+button.secondary { background:var(--surface2); border:1px solid var(--border); color:var(--text); }
+button:hover { opacity:0.92; }
+.tabs { display:flex; gap:6px; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+.tab { background:transparent; color:var(--muted); border:1px solid transparent; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:13px; }
+.tab.active { background:var(--surface2); color:var(--text); border-color:var(--border); }
+.hit-card { background:var(--surface2); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:12px; }
+.hit-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+.mono { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+.pill { padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; text-transform:uppercase; }
+.pill-match { background:rgba(63,185,80,0.18); color:var(--green); }
+.pill-possible_match { background:rgba(210,153,34,0.18); color:var(--amber); }
+.pill-vetoed { background:rgba(248,81,73,0.18); color:var(--red); }
+.pill-non_match { background:rgba(139,148,158,0.18); color:var(--muted); }
+.wf-row { display:grid; grid-template-columns:110px 1fr 180px 66px; gap:8px; align-items:center; padding:4px 0; font-size:12px; border-top:1px solid rgba(48,54,61,0.6); }
+.bar-track { position:relative; height:12px; background:rgba(255,255,255,0.06); border-radius:3px; overflow:hidden; }
+.bar-mid { position:absolute; left:50%; top:0; bottom:0; width:1px; background:var(--border); }
+.bar-pos { position:absolute; left:50%; top:1px; bottom:1px; background:var(--green); }
+.bar-neg { position:absolute; right:50%; top:1px; bottom:1px; background:var(--red); }
+table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px; }
+th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
+th { color:var(--muted); }
+.muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot"></span> rmatchd Explorer</h1>
+  <div id="statsBar" class="meta-pill">Loading index stats…</div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Real-Time Entity Match (POST /v1/match)</h2>
+    <label for="queryJson">Query Record JSON</label>
+    <textarea id="queryJson">{
+  "name": "NURLAN AKHMETOV",
+  "dob": "1990-05-14",
+  "phone": "87015551234",
+  "city": "Astana"
+}</textarea>
+    <div class="row-inline">
+      <div style="flex:1"><label for="topK">Top K</label><input id="topK" type="number" value="10" min="1" max="100"></div>
+      <div style="flex:1"><label for="minProb">Min Prob</label><input id="minProb" type="number" value="0.25" step="0.05" min="0" max="1"></div>
+      <button id="btnMatch" type="button">Match</button>
+    </div>
+    <p id="matchMeta" class="muted" style="margin-top:10px"></p>
+    <hr style="border:none;border-top:1px solid var(--border);margin:16px 0">
+    <h2>Quick Cluster / Entity Lookup</h2>
+    <div class="row-inline">
+      <input id="lookupId" placeholder="Cluster ID or Record Key">
+      <button id="btnLookupCluster" class="secondary" type="button">Cluster</button>
+      <button id="btnLookupEntity" class="secondary" type="button">Entity</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="tabs">
+      <button class="tab active" data-tab="matches" type="button">Match Waterfall Results</button>
+      <button class="tab" data-tab="clusters" type="button">Top Clusters</button>
+      <button class="tab" data-tab="model" type="button">Model & Index Info</button>
+    </div>
+    <div id="tab-matches"><p class="muted">Submit a record on the left to run real-time Fellegi-Sunter matching with Waterfall explainability.</p></div>
+    <div id="tab-clusters" style="display:none"><p class="muted">Loading clusters…</p></div>
+    <div id="tab-model" style="display:none"><pre id="modelPre" class="mono" style="white-space:pre-wrap;font-size:12px"></pre></div>
+  </section>
+</main>
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let clustersLoaded = false;
+let clustersViewSeq = 0;
+function switchTab(name, autoLoad = true) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  ['matches','clusters','model'].forEach(t => document.getElementById('tab-'+t).style.display = t === name ? '' : 'none');
+  if (name === 'clusters' && autoLoad && !clustersLoaded) {
+    loadTopClusters();
+  }
+}
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+function renderWaterfall(expl) {
+  const mkBar = v => {
+    const w = Math.min(50, Math.abs(v) / 16 * 50).toFixed(1);
+    return v >= 0 ? `<div class="bar-pos" style="width:${w}%"></div>` : `<div class="bar-neg" style="width:${w}%"></div>`;
+  };
+  let html = `<div class="wf-row"><span class="mono muted">prior (λ)</span><span class="muted">base prior</span><div class="bar-track"><div class="bar-mid"></div>${mkBar(expl.prior_log2_odds)}</div><span class="mono" style="text-align:right">${expl.prior_log2_odds.toFixed(2)}</span></div>`;
+  for (const st of expl.steps) {
+    const tf = Math.abs(st.tf_adjustment_log2) > 1e-4 ? ` <span class="muted">(TF ${st.tf_adjustment_log2 >= 0 ? '+' : ''}${st.tf_adjustment_log2.toFixed(2)})</span>` : '';
+    html += `<div class="wf-row"><span class="mono">${esc(st.comparison)}</span><span><code>${esc(st.left_value)}</code> vs <code>${esc(st.right_value)}</code> · <span class="muted">${esc(st.level_label)}</span>${tf}</span><div class="bar-track"><div class="bar-mid"></div>${mkBar(st.bayes_factor_log2)}</div><span class="mono" style="text-align:right">${st.bayes_factor_log2 >= 0 ? '+' : ''}${st.bayes_factor_log2.toFixed(2)}</span></div>`;
+  }
+  return html;
+}
+
+async function runMatch() {
+  switchTab('matches');
+  const out = document.getElementById('tab-matches');
+  try {
+    const record = JSON.parse(document.getElementById('queryJson').value);
+    const top_k = Number(document.getElementById('topK').value) || 10;
+    const min_probability = Number(document.getElementById('minProb').value) || 0.0;
+    const res = await fetch('/v1/match', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ record, top_k, min_probability })
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) {}
+    if (!res.ok) {
+      out.innerHTML = `<p style="color:var(--red)">HTTP ${res.status}: ${esc((data && data.error) || text || res.statusText)}</p>`;
+      return;
+    }
+    document.getElementById('matchMeta').textContent = `Evaluated ${data.candidates_evaluated} candidates in ${data.latency_ms.toFixed(3)} ms · ${data.hits.length} hits`;
+    if (!data.hits.length) { out.innerHTML = '<p class="muted">No matching candidates above min_probability.</p>'; return; }
+    out.innerHTML = data.hits.map(h => `
+      <div class="hit-card">
+        <div class="hit-head">
+          <div><strong class="mono">${esc(h.record_key)}</strong> <span class="muted">(${esc(h.source)} · cluster #${h.cluster_id}, size ${h.cluster_size})</span></div>
+          <div><span class="pill pill-${esc(h.decision)}">${esc(h.decision)}</span> <span class="mono">p=${h.match_probability.toFixed(4)} (${h.match_weight.toFixed(2)} bits)</span></div>
+        </div>
+        ${renderWaterfall(h.explanation)}
+      </div>`).join('');
+  } catch (e) {
+    out.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`;
+  }
+}
+
+async function loadTopClusters() {
+  const seq = ++clustersViewSeq;
+  const cEl = document.getElementById('tab-clusters');
+  cEl.innerHTML = '<p class="muted">Loading top clusters…</p>';
+  try {
+    const res = await fetch('/v1/clusters?limit=25&min_size=2');
+    const text = await res.text();
+    if (seq !== clustersViewSeq) return;
+    let cl = null;
+    try { cl = JSON.parse(text); } catch (_) {}
+    if (!res.ok || !cl) {
+      cEl.innerHTML = `<p style="color:var(--red)">HTTP ${res.status}: ${esc((cl && cl.error) || text || res.statusText)}</p>`;
+      return;
+    }
+    clustersLoaded = true;
+    if (!cl.clusters || !cl.clusters.length) { cEl.innerHTML = '<p class="muted">No multi-record clusters.</p>'; return; }
+    cEl.innerHTML = cl.clusters.map(c => `
+      <div class="hit-card">
+        <div class="hit-head"><strong>Cluster #${c.cluster_id}</strong><span class="muted">${c.size} records · confidence ${c.confidence.toFixed(3)}</span></div>
+        <table><thead><tr><th>Key</th><th>Source</th><th>Attributes</th></tr></thead><tbody>
+          ${c.members.map(m => `<tr><td class="mono">${esc(m.record_key)}</td><td>${esc(m.source)}</td><td>${esc(Object.entries(m.attributes).map(([k,v])=>k+'='+v).join(' · '))}</td></tr>`).join('')}
+        </tbody></table>
+      </div>`).join('');
+  } catch (e) {
+    if (seq !== clustersViewSeq) return;
+    cEl.innerHTML = `<p style="color:var(--red)">Failed to load clusters: ${esc(e.message)}</p>`;
+  }
+}
+
+async function loadInitial() {
+  try {
+    const res = await fetch('/v1/stats');
+    const text = await res.text();
+    if (!res.ok) {
+      document.getElementById('statsBar').textContent = `Stats error (HTTP ${res.status})`;
+      return;
+    }
+    const st = JSON.parse(text);
+    document.getElementById('statsBar').textContent = `${st.provenance.dataset} · ${st.provenance.record_count} records · ${st.provenance.cluster_count} clusters · model: ${st.model.name}`;
+    document.getElementById('modelPre').textContent = JSON.stringify(st, null, 2);
+  } catch (e) {
+    document.getElementById('statsBar').textContent = `Stats unavailable: ${e.message}`;
+  }
+}
+
+document.getElementById('btnMatch').addEventListener('click', runMatch);
+async function safeLookup(url) {
+  const seq = ++clustersViewSeq;
+  switchTab('clusters', false);
+  const target = document.getElementById('tab-clusters');
+  try {
+    const res = await fetch(url);
+    const text = await res.text();
+    if (seq !== clustersViewSeq) return;
+    let rendered = text;
+    try { rendered = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {}
+    if (!res.ok) {
+      target.innerHTML = `<p style="color:var(--red)">HTTP ${res.status}: ${esc(rendered)}</p>`;
+      return;
+    }
+    target.innerHTML = `<pre class="mono" style="white-space:pre-wrap;font-size:12px">${esc(rendered)}</pre>`;
+  } catch (e) {
+    if (seq !== clustersViewSeq) return;
+    target.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`;
+  }
+}
+document.getElementById('btnLookupCluster').addEventListener('click', () => {
+  const id = document.getElementById('lookupId').value.trim();
+  if (!id || !/^\d+$/.test(id)) {
+    ++clustersViewSeq;
+    switchTab('clusters', false);
+    document.getElementById('tab-clusters').innerHTML = '<p style="color:var(--red)">Enter a numeric Cluster ID.</p>';
+    return;
+  }
+  safeLookup('/v1/cluster/' + encodeURIComponent(id));
+});
+document.getElementById('btnLookupEntity').addEventListener('click', () => {
+  const id = document.getElementById('lookupId').value.trim();
+  if (!id) {
+    ++clustersViewSeq;
+    switchTab('clusters', false);
+    document.getElementById('tab-clusters').innerHTML = '<p style="color:var(--red)">Enter a Record Key or numeric Record ID.</p>';
+    return;
+  }
+  safeLookup('/v1/entity/' + encodeURIComponent(id));
+});
+loadInitial();
+</script>
+</body>
+</html>

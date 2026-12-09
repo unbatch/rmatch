@@ -1,0 +1,37 @@
+[workspace]
+
+[package]
+name = "rmatch-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rmatch-core = { path = "../crates/rmatch-core", default-features = false }
+rmatch-ffi = { path = "../crates/rmatch-ffi" }
+
+[[bin]]
+name = "fuzz_rmatch01_decode"
+path = "fuzz_targets/fuzz_rmatch01_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_normalize_similarity"
+path = "fuzz_targets/fuzz_normalize_similarity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ffi_inputs"
+path = "fuzz_targets/fuzz_ffi_inputs.rs"
+test = false
+doc = false
+bench = false

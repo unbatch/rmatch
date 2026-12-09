@@ -1,0 +1,36 @@
+{
+  "home": "index.md",
+  "sections": [
+    {
+      "title": "Overview",
+      "items": [
+        { "title": "Home", "file": "index.md", "slug": "" },
+        { "title": "Why rmatch & Non-Goals", "file": "why-rmatch.md", "slug": "why-rmatch" },
+        { "title": "Getting Started", "file": "getting-started.md", "slug": "getting-started" },
+        { "title": "Benchmarks & Scaling", "file": "benchmarks.md", "slug": "benchmarks-and-scaling" }
+      ]
+    },
+    {
+      "title": "Core Engine & Format",
+      "items": [
+        { "title": "Architecture", "file": "architecture.md", "slug": "architecture" },
+        { "title": "RMATCH01 Binary Format", "file": "rmatch01-binary-format.md", "slug": "rmatch01-binary-format" },
+        { "title": "Model & CLI Reference", "file": "model-and-cli-reference.md", "slug": "model-and-cli-reference" }
+      ]
+    },
+    {
+      "title": "Service & Integrations",
+      "items": [
+        { "title": "HTTP Service & MCP", "file": "service.md", "slug": "http-service-and-mcp" },
+        { "title": "Language Bindings", "file": "language-bindings.md", "slug": "language-bindings" }
+      ]
+    },
+    {
+      "title": "Operations & Quality",
+      "items": [
+        { "title": "Security & Operations", "file": "security-and-operations.md", "slug": "security-and-operations" },
+        { "title": "Roadmap", "file": "roadmap.md", "slug": "roadmap" }
+      ]
+    }
+  ]
+}
