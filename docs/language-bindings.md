@@ -169,8 +169,10 @@ with rmatch.Index.open("out/entities.rmatch", verify_mode="header_only") as idx:
     # Inspect largest clusters, entities, or pairwise Waterfall using index TF table
     top = idx.top_clusters(limit=10, min_size=2)
     explanation = idx.explain_ids("crm_01", "crm_02")
+    inline_wf = idx.explain_records({"name": "Нұрлан Ахметов"}, {"name": "Nurlan Akhmetov"})
 
-# Standalone text normalizer & Kazakhstan mod-11 IIN/BIN validator
+# Load from TOML string & standalone utilities
+model_from_toml = rmatch.Model.from_toml_str(open("examples/model_kz_entities.toml").read())
 print(rmatch.normalize_text("kz_ru_lat", "Нұрлан Ахметов"))
 print(rmatch.validate_iin_bin("900514350123"))
 ```
@@ -199,9 +201,14 @@ Header: [`crates/rmatch-ffi/include/rmatch.h`](https://github.com/unbatch/rmatch
 | `rmatch_index_close(handle)` | Close handle and unmap index |
 | `rmatch_index_record_count(handle)` / `rmatch_index_cluster_count(handle)` | Index counts |
 | `rmatch_index_stats_json(handle)` | JSON with `provenance`, `model_name`, `columns`, `sources`, and `cluster_summary` |
+| `rmatch_index_warm(handle)` / `rmatch_index_warm_hybrid(handle)` | Page-cache warming (full prefault or hybrid hot fences + `MADV_RANDOM`) |
 | `rmatch_index_match_json(handle, query_json, top_k, min_prob)` | Real-time matching (`double` probability) |
-| `rmatch_index_match_ppm_json(handle, query_json, top_k, min_prob_ppm)` | Real-time matching (`uint32_t` parts-per-million, ideal for FFI without float ABI issues) |
+| `rmatch_index_match_ppm_json(handle, query_json, top_k, min_prob_ppm)` | Real-time matching (`uint32_t` parts-per-million) |
+| `rmatch_index_match_grouped_json` / `rmatch_index_match_grouped_bits_json` | Real-time matching with `group_by_cluster` (`double` or lossless IEEE-754 `uint64_t` bits) |
+| `rmatch_index_match_batch_json` / `rmatch_index_match_batch_bits_json` | Parallel batch matching (`double` or IEEE-754 `uint64_t` bits) with `group_by_cluster` |
+| `rmatch_index_top_clusters_json(handle, limit, min_size)` | Largest resolved clusters (`O(C log k)`) |
 | `rmatch_index_explain_ids_json(handle, left_key, right_key)` | Waterfall JSON for two indexed keys |
+| `rmatch_index_explain_records_json(handle, record_a_json, record_b_json)` | Waterfall JSON for two inline JSON records using index TF table |
 | `rmatch_index_get_entity_json(handle, key_or_id)` | Entity record view JSON |
 | `rmatch_index_get_cluster_json(handle, cluster_id)` | Cluster view JSON |
 | `rmatch_normalize_text(mode, input)` | Standalone text normalization (all 13 modes) |
@@ -230,16 +237,18 @@ func main() {
         log.Fatal(err)
     }
     defer idx.Close()
+    idx.WarmHybrid()
 
-    resp, err := idx.Match(map[string]string{
+    resp, err := idx.MatchGrouped(map[string]string{
         "name":  "Nurlan Akhmetov",
         "phone": "87015551234",
-    }, 5, 0.50)
+    }, 5, 0.50, true)
     if err != nil {
         log.Fatal(err)
     }
     fmt.Printf("evaluated=%d hits=%d\n", resp.CandidatesEvaluated, len(resp.Hits))
 
+    // Also available: idx.Warm(), idx.Match(...), idx.MatchBatch(...), idx.TopClusters(...), idx.ExplainRecords(...)
     norm, _ := rmatch.NormalizeText("kz_ru_lat", "Нұрлан Ахметов")
     iin, _ := rmatch.ValidateIinBin("900514350123")
     fmt.Println(norm, iin.Valid)
@@ -272,6 +281,8 @@ wasm-pack build crates/rmatch-wasm --target web --release
 ```js
 import init, {
   dedupe_csv_json,
+  preset_model_toml,
+  model_diagnostics_json,
   normalize_text,
   validate_iin_bin_json,
   WasmRmatchIndex,
@@ -279,14 +290,17 @@ import init, {
 
 await init();
 
-// 1. Deduplicate an uploaded CSV 100% client-side (auto or custom model.toml)
-const result = JSON.parse(dedupe_csv_json(csvText, "", true));
+// 1. Deduplicate an uploaded CSV 100% client-side (auto, preset, or custom model.toml)
+const presetToml = preset_model_toml("person_kz");
+const result = JSON.parse(dedupe_csv_json(csvText, presetToml, true));
 console.log(result.summary, result.top_clusters, result.golden_csv);
 
-// 2. Load a read-only RMATCH01 index into the browser for sub-ms matching
+// 2. Load a read-only RMATCH01 index into the browser for sub-ms matching & explainability
 const bytes = new Uint8Array(await (await fetch("/entities.rmatch")).arrayBuffer());
 const idx = new WasmRmatchIndex(bytes, true); // verify_full = true
-const hits = JSON.parse(idx.match_json(JSON.stringify({ name: "Nurlan Akhmetov" }), 5, 0.5));
-console.log(hits);
+const hits = JSON.parse(idx.match_grouped_json(JSON.stringify({ name: "Nurlan Akhmetov" }), 5, 0.5, true));
+const topClusters = JSON.parse(idx.top_clusters_json(10, 2));
+const wf = JSON.parse(idx.explain_ids_json("crm_01", "crm_02"));
+console.log(hits, topClusters, wf);
 idx.free();
 ```

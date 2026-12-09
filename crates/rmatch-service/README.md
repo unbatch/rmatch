@@ -24,7 +24,7 @@ Production read-only real-time entity matching service (`rmatchd`), embedded air
 | `/v1/cluster/{id}` | `GET` | Bearer* | Fetch cluster confidence and all member records |
 | `/v1/clusters` | `GET` | Bearer* | List largest clusters (`?limit=25&min_size=2`, `O(C log k)`) |
 | `/admin/reload` | `POST` | Admin Bearer | Serialized (`409 Conflict` if busy), `snapshot_dir`-contained atomic hot-reload (`16 KiB` body limit) |
-| `/mcp` | `POST` | Bearer* | Streamable HTTP JSON-RPC 2.0 MCP `2025-03-26` (`1 MiB` body limit; 6 tools including `rmatch_list_clusters`) |
+| `/mcp` | `POST` | Bearer* | Streamable HTTP JSON-RPC 2.0 MCP `2025-03-26` (`1 MiB` body limit; 7 tools including `rmatch_match_batch` and `rmatch_list_clusters`) |
 
 *\*Read Bearer auth (`Authorization: Bearer <api_key>`) is enforced when `--api-key` / `RMATCH_API_KEY` / `api_key` is set. Admin Bearer auth requires `--admin-api-key` / `RMATCH_ADMIN_API_KEY` / `admin_api_key` (`403 Forbidden` if only a read key is configured or presented). †`/metrics` requires read Bearer auth unless `--public-metrics` / `public_metrics = true` is set.*
 

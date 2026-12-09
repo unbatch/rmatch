@@ -17,7 +17,7 @@
 - **Zero-copy `RMATCH01` `mmap` index with POD TF & `warm_hybrid`**: single-file 64-byte-aligned format with CRC32C checksums, 4 KiB page-fence blocking (`BLOCK_FENCE_STRIDE = 512`), zero-copy POD `TfDict` sections (`41`–`43` — **`< 0.4 ms` `HeaderOnly` open** on multi-GB indexes with zero heap `FastMap` deserialization), `Arc<[u8]>` `open_shared`, and `warm()` / `warm_hybrid()`.
 - **Rich streaming `--emit-rgraph` (`RGRAPH01`) export**: 2-pass flat CSR + streaming disk writer emitting `GoldenEntity` / `SourceRecord` / penalized `Attribute` nodes with populated `NodeAttrs`, `EdgeAttrs` (`POSSIBLE_MATCH` prob/weight, `RESOLVED_AS` confidence), optional `CANNOT_LINK` edges, and `KeyRadixIndex` (section 38) verified by `rgraph inspect --verify`.
 - **Production `rmatchd`, CLI, Python DSL, C/Go, & WebAssembly**:
-  - `rmatchd`: `rmatchd.toml` config, separated constant-time Bearer auth (`--api-key`/`RMATCH_API_KEY` + `--admin-api-key`/`RMATCH_ADMIN_API_KEY`, optional `--public-metrics`), strict `--allowed-origin` / `Host` enforcement, `POST /v1/match` (`group_by_cluster`), `POST /v1/match/batch` (bounded worker pool), serialized `--snapshot-dir`-contained atomic hot-reload (`POST /admin/reload`), `GET /healthz`, `GET /readyz`, `GET /metrics` (Prometheus), `GET /openapi.json` (OpenAPI 3.1), hardened Explorer UI, and MCP `2025-03-26` (`POST /mcp` + stdio `rmatch-mcp` + 6 tools).
+  - `rmatchd`: `rmatchd.toml` config, separated constant-time Bearer auth (`--api-key`/`RMATCH_API_KEY` + `--admin-api-key`/`RMATCH_ADMIN_API_KEY`, optional `--public-metrics`), strict `--allowed-origin` / `Host` enforcement, `POST /v1/match` (`group_by_cluster`), `POST /v1/match/batch` (bounded worker pool), serialized `--snapshot-dir`-contained atomic hot-reload (`POST /admin/reload`), `GET /healthz`, `GET /readyz`, `GET /metrics` (Prometheus), `GET /openapi.json` (OpenAPI 3.1), hardened Explorer UI, and MCP `2025-03-26` (`POST /mcp` + stdio `rmatch-mcp`, 7 tools including `rmatch_match_batch`).
   - `rmatch` CLI (10 commands): `train`, `dedupe`, `link`, `build-index`, `match`, `eval`, `inspect`, `explain`, `report`, `bench`.
   - `rmatch-py`: fluent `Model` / `ModelBuilder` DSL (`Model.person_global()`, `person_kz()`, `company()`, `product()`), zero-copy Arrow C Stream `clusters`, `pairs`, and `golden` tables, `rmatch.train()` + `rmatch.explain()` with Jupyter `_repr_html_()`, `Index.match_batch()`, `Index.top_clusters()`, and `Index.warm_hybrid()`.
   - `rmatch-ffi` + `bindings/go` + `rmatch-wasm` (zero-trust browser CSV deduplicator).
@@ -100,27 +100,28 @@ See [Language Bindings](docs/language-bindings.md) for complete Rust, Python, C-
 
 All measurements run on a single host (`Intel x86_64`, 32 logical cores, 256 GiB RAM, `--release` with `lto = true`, `codegen-units = 1`) against **`Splink 5.0.0` on `DuckDB 2.0.1`**. Full methodology, all 5 suites, and 1B-row projections live in [`docs/benchmarks.md`](docs/benchmarks.md) and [`benchmarks/eval_open_datasets.py`](benchmarks/eval_open_datasets.py).
 
-### 2M & 5M Scale Head-to-Head (`rmatch --external` vs `Splink 5.0`)
+### 2M, 5M & 10M Scale (`rmatch --external` vs `Splink 5.0` with SQL Translit + Skew Guards)
 
 | Dataset / Scale | Engine | Time | Peak Private / Total RSS | Cluster F1 | `RMATCH01` Open / Match p50 |
 |---|---|---:|---:|---:|---|
-| `MusicBrainz 2M` (1.94M) | `rmatch` (in-memory) | **11.31 s** | — / 697 MiB | **0.3308** | `627 MiB`: **0.291 ms** / **239 µs** |
-| `MusicBrainz 2M` (1.94M) | **`rmatch --external` (128 MiB)** | 25.49 s | **47.1** / **296 MiB** | 0.2907 | — |
-| `MusicBrainz 2M` (1.94M) | `Splink 5.0` *(SQL skew guard)* | 25.40 s | 8,492 / 6,932 MiB | 0.0000 *(154B FP)* | — |
-| `synth_2m` (2M Cyr/Lat) | **`rmatch --external` (256 MiB)** | **5.68 s** | **66.9** / **253 MiB** | **0.9752** | `557 MiB`: **0.353 ms** / **132 µs** |
-| `synth_2m` (2M Cyr/Lat) | `Splink 5.0` (DuckDB) | 6.82 s | 3,316 / 2,328 MiB | 0.5046 | — |
-| `synth_5m` (5M Cyr/Lat) | **`rmatch --external` (512 MiB)** | 18.57 s | **167.8** / **609 MiB** | **0.9355** | `1.38 GiB`: **0.332 ms** / **135 µs** |
-| `synth_5m` (5M Cyr/Lat) | `Splink 5.0` (DuckDB) | **18.31 s** | 7,956 / 6,623 MiB | 0.2745 | — |
+| `MusicBrainz 2M` (1.94M) | `rmatch` (in-memory) | **9.02 s** | 977 / 796 MiB | **0.3303** | `625 MiB`: **0.274 ms** / **182 µs** |
+| `MusicBrainz 2M` (1.94M) | **`rmatch --external` (128 MiB)** | 24.62 s | **189** / **413 MiB** | 0.3124 | — |
+| `MusicBrainz 2M` (1.94M) | `Splink 5.0` *(SQL skew guard)* | 29.51 s | 8,507 / 6,977 MiB | 0.0000 *(154B FP)* | — |
+| `synth_2m` (2M Cyr/Lat) | **`rmatch --external` (256 MiB)** | **5.67 s** | **210** / **397 MiB** | **0.9752** | `557 MiB`: **0.265 ms** / **87 µs** |
+| `synth_2m` (2M Cyr/Lat) | `Splink 5.0` *(+ SQL translit)* | 5.73 s | 3,117 / 2,093 MiB | 0.4343 | — |
+| `synth_5m` (5M Cyr/Lat) | **`rmatch --external` (512 MiB)** | **17.72 s** | **553** / **973 MiB** | **0.9355** | `1.35 GiB`: **0.239 ms** / **115 µs** |
+| `synth_5m` (5M Cyr/Lat) | `Splink 5.0` *(+ SQL translit)* | 20.72 s | 7,725 / 6,412 MiB | 0.2315 | — |
+| `bench_10m` (10M KZ/RU/Lat) | **`rmatch bench --external` (1 GiB)** | 150.93 s *(resolve)* | **1.15** / **2.51 GiB** | **0.9746** | `3.13 GiB`: **0.374 ms** / **173 µs** |
 
 ### Open Datasets: `rmatch` vs `Splink 5.0`
 
 | Public Dataset | Scale | `rmatch` Time / RSS | `Splink 5.0` Time / RSS | `rmatch` Quality | `Splink 5.0` Quality |
 |---|---|---:|---:|---|---|
-| `historical_50k` (MIT) | 50,578 rows (5,156 clusters) | **0.31 s / 37.0 MiB** | 2.25 s / 385.2 MiB | F1 **0.8283** (anti-chain P=**0.9897**) | F1 0.8285 (P=0.9161) |
-| `febrl4` (MIT) | 5,000 × 5,000 link | **0.25 s / 11.3 MiB** | 1.75 s / 240.0 MiB | F1 **0.9979** / PR-AUC **0.9978** | F1 0.9977 / PR-AUC 0.9966 |
-| `DBLP-Scholar` (CC-BY-4.0) | 2,616 × 64,263 link | **0.81 s / 53.3 MiB** | 2.60 s / 437.0 MiB | F1 **0.8349** / PR-AUC **0.8874** | F1 0.7350 / PR-AUC 0.6805 |
-| `OpenSanctions` Slice 3A (Cyrillic↔Latin) | 42,638 entities (25,998 pairs) | **2.23 s / 43.7 MiB** | 15.92 s / 8,447 MiB (raw)<br>8.47 s / 4,831 MiB (+translit) | F1 **0.5168** / PR-AUC **0.3901** (out-of-box) | F1 0.0204 (raw)<br>F1 0.4362 (+Py translit) |
-| `MusicBrainz 200K` (CC-BY-4.0) | 193,750 rows (100k clusters) | **0.99 s / 86.6 MiB** | 3.31 s / 615.6 MiB | F1 **0.5180** (P=**0.7681**); `RMATCH01` **54.3 µs** p50 | F1 0.1411 (P=0.0801 WCC snowball) |
+| `historical_50k` (MIT) | 50,578 rows (5,156 clusters) | **0.28 s / 38.9 MiB** | 1.84 s / 392.4 MiB | F1 **0.8283** (anti-chain P=**0.9899**) | F1 0.8285 (P=0.9161) |
+| `febrl4` (MIT) | 5,000 × 5,000 link | **0.19 s / 13.7 MiB** | 1.49 s / 239.4 MiB | F1 **0.9989** / PR-AUC **0.9986** | F1 0.9977 / PR-AUC 0.9966 |
+| `DBLP-Scholar` (CC-BY-4.0) | 2,616 × 64,263 link | **0.74 s / 48.6 MiB** | 2.02 s / 438.8 MiB | F1 **0.8506** / PR-AUC **0.8377** | F1 0.7350 / PR-AUC 0.6803 |
+| `OpenSanctions` Slice 3A (Cyrillic↔Latin) | 42,638 entities (25,998 pairs) | 28.50 s / **93.3 MiB** | 4.62 s / 1,784 MiB (raw)<br>**2.12 s** / 1,031 MiB (+translit) | F1 **0.6131** / PR-AUC **0.4643** (out-of-box) | F1 0.0203 (raw)<br>F1 0.4156 (+Py translit) |
+| `MusicBrainz 200K` (CC-BY-4.0) | 193,750 rows (100k clusters) | **0.83 s / 86.1 MiB** | 3.35 s / 615.3 MiB | F1 **0.5159** (P=**0.7574**); `rmatchd` **11,052 QPS** | F1 0.1411 (P=0.0801 WCC snowball) |
 
 ---
 
@@ -151,7 +152,7 @@ All measurements run on a single host (`Intel x86_64`, 32 logical cores, 256 GiB
 
 ## Documentation
 
-- **Documentation Guide**: [Docs Home](docs/index.md) · [Why rmatch & Non-Goals](docs/why-rmatch.md) · [Getting Started](docs/getting-started.md) · [Model & CLI Reference](docs/model-and-cli-reference.md) · [Architecture](docs/architecture.md) · [RMATCH01 Binary Format](docs/rmatch01-binary-format.md) · [HTTP Service & MCP](docs/service.md) · [Language Bindings](docs/language-bindings.md) · [Benchmarks & Scaling](docs/benchmarks.md) · [Security & Operations](docs/security-and-operations.md) · [Roadmap](docs/roadmap.md)
+- **Documentation Guide**: [Docs Home](docs/index.md) · [Why rmatch & Non-Goals](docs/why-rmatch.md) · [Getting Started](docs/getting-started.md) · [Model & CLI Reference](docs/model-and-cli-reference.md) · [Architecture](docs/architecture.md) · [RMATCH01 Binary Format](docs/rmatch01-binary-format.md) · [HTTP Service & MCP](docs/service.md) · [Language Bindings](docs/language-bindings.md) · [Graph Export & rgraph](docs/graph-export-and-rgraph.md) · [Benchmarks & Scaling](docs/benchmarks.md) · [Security & Operations](docs/security-and-operations.md) · [Roadmap](docs/roadmap.md)
 - **Project**: [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ## License

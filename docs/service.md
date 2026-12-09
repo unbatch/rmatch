@@ -60,7 +60,7 @@ RMATCH_ADMIN_API_KEY="prod-admin-token" \
 
 ## 2. Authentication & Origin Enforcement
 
-- **Read/query Bearer auth (`--api-key` / `RMATCH_API_KEY`)**: protects `/v1/*`, `/mcp`, and `/metrics` (unless `--public-metrics` / `public_metrics = true` is explicitly set), verified in constant time (`std::hint::black_box`).
+- **Read/query Bearer auth (`--api-key` / `RMATCH_API_KEY`)**: protects `/v1/*`, `/mcp`, and `/metrics` (unless `--public-metrics` / `public_metrics = true` is explicitly set), accepting RFC 9110 case-insensitive `Bearer` schemes and verified in constant time (`std::hint::black_box`). The Explorer UI (`/`) includes an optional Bearer token input and `group_by_cluster` toggle.
 - **Dedicated admin Bearer auth (`--admin-api-key` / `RMATCH_ADMIN_API_KEY`)**: protects `/admin/*`. Read-only tokens are rejected with `403 Forbidden`; if `api_key` is enabled without `admin_api_key`, `/admin/*` is disabled (`403 Forbidden`).
 - **Minimal public probes**: `/healthz` (`{"status":"ok"}`) and `/readyz` (`{"ready":true}`) remain public without leaking internal dataset names, paths, or counts; Explorer UI (`/`) returns `Content-Security-Policy` (`default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
 - **Strict `Origin` validation**: `Origin` headers are parsed strictly as `(scheme, host, port)` (case-insensitive `http`/`https`, canonicalized IPv6) and must match either an explicit `--allowed-origin` entry or the request's exact `Host` header (blocking `localhost.evil.com`, cross-port tricks, and duplicate `Origin` headers).
@@ -221,11 +221,12 @@ curl -s -X POST http://127.0.0.1:8090/admin/reload \
 
 ## 6. Native MCP Server (`2025-03-26`)
 
-Both `rmatchd` (`POST /mcp`) and standalone stdio `rmatch-mcp` expose the exact same 6 MCP tools over JSON-RPC 2.0 (`protocolVersion: "2025-03-26"`):
+Both `rmatchd` (`POST /mcp`) and standalone stdio `rmatch-mcp` expose the exact same 7 MCP tools over JSON-RPC 2.0 (`protocolVersion: "2025-03-26"`):
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `rmatch_match` | `record`, `top_k=10`, `min_probability=0.5`, `group_by_cluster=false` | Match an incoming entity record with Waterfall explainability |
+| `rmatch_match` | `record`, `top_k=10`, `min_probability=0.5`, `group_by_cluster=false` | Match an incoming entity record with Waterfall explainability (`top_k=0` returns zero hits) |
+| `rmatch_match_batch` | `records`, `top_k=10`, `min_probability=0.5`, `group_by_cluster=false` | Match a batch of records in parallel (bounded by `max_batch_size`) |
 | `rmatch_explain` | `left_id`/`right_id` or `record_a`/`record_b` | Explain the pairwise Fellegi-Sunter Waterfall score |
 | `rmatch_get_entity` | `id` | Fetch an indexed record and cluster metadata by key or ID |
 | `rmatch_get_cluster` | `cluster_id` | Fetch all member records and confidence score for a cluster |

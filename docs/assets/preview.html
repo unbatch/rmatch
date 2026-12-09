@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>rmatch: probabilistic entity resolution background preview</title>
+  <meta name="theme-color" content="#101418">
+  <meta name="color-scheme" content="dark">
+  <link rel="stylesheet" href="./preview.css">
+  <script src="./coalesce.js" defer></script>
+</head>
+<body>
+  <canvas id="field" aria-hidden="true"></canvas>
+  <div class="scrim" aria-hidden="true"></div>
+
+  <header class="top">
+    <a class="brand" href="#" aria-label="Unbatch">
+      <svg class="mark" viewBox="40 40 432 432" aria-hidden="true">
+        <path d="M64 40H220A12 12 0 0 1 232 52V284A12 12 0 0 0 244 296H268A12 12 0 0 0 280 284V200A16 16 0 0 1 296 184H448A24 24 0 0 1 472 208V448A24 24 0 0 1 448 472H64A24 24 0 0 1 40 448V64A24 24 0 0 1 64 40Z"/>
+        <rect class="mark-out" x="280" y="40" width="192" height="96" rx="24"/>
+      </svg>
+      <span class="wordmark">unbatch</span>
+    </a>
+    <nav class="links" aria-label="Site">
+      <a href="../index.md">Docs</a>
+      <a href="https://github.com/unbatch/rmatch">GitHub<span class="arrow" aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+
+  <main class="content">
+    <h1>Probabilistic entity resolution on bounded RAM.</h1>
+    <p class="lede">Fellegi-Sunter scoring, semi-supervised EM, hard cannot-link vetoes, and anti-chaining clustering in one offline binary.</p>
+
+    <section class="projects" aria-labelledby="projects-title">
+      <h2 id="projects-title" class="label">Engine</h2>
+      <article class="project">
+        <h3 class="project-head">
+          <a class="project-link" href="https://github.com/unbatch/rmatch">
+            <span class="project-name">rmatch</span>
+            <span class="badges"><span class="badge">Rust</span> <span class="badge">Apache-2.0</span></span>
+            <span class="arrow" aria-hidden="true">↗</span>
+          </a>
+        </h3>
+        <p class="project-desc">External-memory batch deduplication, zero-copy RMATCH01 mmap indexes with POD TF dictionaries, Waterfall explainability, and direct RGRAPH01 snapshot export.</p>
+        <dl class="stats">
+          <div><dt>rows</dt><dd>10.0M</dd></div>
+          <div><dt>private ram</dt><dd>1.15&nbsp;GiB</dd></div>
+          <div><dt>open</dt><dd>0.374&nbsp;ms</dd></div>
+          <div><dt>match p50</dt><dd>173&nbsp;µs</dd></div>
+        </dl>
+        <p class="note">External-memory KZ/RU/Latin stress run on one workstation. <a href="../benchmarks.md">Benchmarks</a></p>
+      </article>
+    </section>
+  </main>
+
+  <footer class="hud">
+    <span id="hud-status" class="hud-status" aria-hidden="true"></span>
+    <span id="hud-pair" class="hud-pair" aria-hidden="true"></span>
+    <span class="copy">© 2026 Unbatch</span>
+  </footer>
+</body>
+</html>

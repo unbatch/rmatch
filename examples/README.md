@@ -1,14 +1,14 @@
-# rmatch Examples & `rmatch -> rgraph` Pipeline
+# `rmatch` Examples and `rmatch -> rgraph` Pipeline
 
-These samples showcase KZ/RU/Latin cross-script deduplication, Kazakhstan IIN/BIN check-digit validation with `cannot-link` hard vetoes (`crm_01` vs `crm_04` share identical name/DOB/phone/city but have **different valid 12-digit IINs**, so anti-chaining refuses to merge them!), OPF stripping (`ТОО "Астана-Строй"` ↔ `ZHSHS ASTANA STROY LLP`), and direct `RGRAPH01` export.
+These samples demonstrate KZ/RU/Latin cross-script deduplication, Kazakhstan IIN/BIN check-digit validation with `cannot-link` hard vetoes (`crm_01` and `crm_04` share identical name, DOB, phone, and city but hold distinct valid 12-digit IINs, so anti-chaining refuses to merge them), OPF stripping (`ТОО "Астана-Строй"` and `ZHSHS ASTANA STROY LLP`), and direct `RGRAPH01` export.
 
 ## Included Files
 
-- [`entities_crm.csv`](entities_crm.csv): 14 dirty KZ/RU/Latin person & company records with cross-script transliteration, swapped tokens, patronymics, OPF variants, missing IINs, and a conflicting-IIN hard-veto pair.
+- [`entities_crm.csv`](entities_crm.csv): 14 noisy KZ/RU/Latin person and company records with cross-script transliteration, swapped tokens, patronymics, OPF variants, missing IINs, and a conflicting-IIN hard-veto pair.
 - [`sanctions_watchlist.csv`](sanctions_watchlist.csv): SWIFT-style Latin watchlist records for cross-script `rmatch link` screening.
-- [`model_kz_entities.toml`](model_kz_entities.toml): Declarative Fellegi-Sunter model with multi-pass blocking, TF adjustment, `cannot_link_on_mismatch = true` on `iin_bin`, and Golden Record survivorship rules.
+- [`model_kz_entities.toml`](model_kz_entities.toml): declarative Fellegi-Sunter model with multi-pass blocking, TF adjustment, `cannot_link_on_mismatch = true` on `iin_bin`, and Golden Record survivorship rules.
 
-## 1. Deduplicate, Build `RMATCH01` Index, Emit `RGRAPH01`, and Generate HTML Report
+## 1. Deduplicate, Build `RMATCH01`, Emit `RGRAPH01`, and Write HTML Report
 
 ```bash
 rmatch dedupe \
@@ -21,11 +21,11 @@ rmatch dedupe \
   --report out/report.html
 ```
 
-## 2. Inspect & Verify Both Binary Formats (`RMATCH01` + `RGRAPH01`)
+## 2. Verify Both Binary Formats (`RMATCH01` and `RGRAPH01`)
 
 ```bash
-rmatch inspect --verify out/entities.rmatch
-rgraph inspect --verify out/entities.rgraph
+rmatch inspect out/entities.rmatch --verify
+rgraph inspect out/entities.rgraph --verify
 ```
 
 ## 3. Explain a `cannot-link` Veto via Waterfall JSON
@@ -44,9 +44,15 @@ rmatch link \
   --out-pairs out/watchlist_hits.jsonl
 ```
 
-## 5. Serve Real-Time Matching + Waterfall Explorer UI + MCP
+## 5. Serve Real-Time Matching, Explorer UI, and MCP
 
 ```bash
-rmatchd --index out/entities.rmatch --bind 127.0.0.1:8090
+rmatchd --index out/entities.rmatch --bind 127.0.0.1:8090 --warm-hybrid
 # Open http://127.0.0.1:8090/ or POST JSON to /v1/match or /mcp
 ```
+
+For real-world entity resolution upstream of `rgraph` on EU public procurement data (`1,098,451` notices via `build_eu_ted.py --rmatch`), see [`docs/graph-export-and-rgraph.md`](../docs/graph-export-and-rgraph.md).
+
+## Documentation
+
+[Getting Started](https://github.com/unbatch/rmatch/blob/main/docs/getting-started.md) · [Graph Export & rgraph](https://github.com/unbatch/rmatch/blob/main/docs/graph-export-and-rgraph.md)

@@ -1,6 +1,6 @@
-# rmatch-cli
+# `rmatch-cli`
 
-Standalone zero-bloat CLI (`rmatch`) for training, deduplicating (in-memory or billion-row `--external`), linking, indexing (`RMATCH01`), exporting (`RGRAPH01`), evaluating, matching, inspecting, explaining, reporting, and benchmarking entity resolution pipelines.
+Standalone CLI (`rmatch`) for training, deduplicating (in-memory or `--external`), linking, indexing (`RMATCH01`), exporting (`RGRAPH01`), evaluating, matching, inspecting, explaining, reporting, and benchmarking entity resolution pipelines.
 
 ## Commands
 
@@ -32,7 +32,7 @@ rmatch dedupe \
   --out-index out/entities.rmatch \
   --emit-rgraph out/entities.rgraph
 
-# Semi-supervised EM training with labeled validation pairs
+# Semi-supervised EM training with labeled validation pairs (or --preset person_kz|person_global|company|product)
 rmatch train --input data.parquet --model model.toml --labels pairs.csv --out trained.toml
 
 # O(N) cluster evaluation against ground truth
@@ -41,6 +41,10 @@ rmatch eval --clusters out/clusters.parquet --truth truth.csv --json
 # Streaming batch match from stdin JSONL
 cat queries.jsonl | rmatch match --index out/entities.rmatch --warm-hybrid --group-by-cluster
 ```
+
+## Documentation
+
+[Model & CLI Reference](https://github.com/unbatch/rmatch/blob/main/docs/model-and-cli-reference.md) · [Benchmarks](https://github.com/unbatch/rmatch/blob/main/docs/benchmarks.md)
 
 ## License
 

@@ -3,6 +3,25 @@
 All notable changes to `rmatch` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Rich `RGRAPH01` metadata & indexes (`rmatch-core`)**:
+  - Native `MetadataJson` (section 28), `NodeHotScores` (section 32), and compressed Roaring/bitpacked `LabelIndex` (section 35) verified directly by `rgraph inspect --verify`, plus the [Graph Export & `rgraph`](docs/graph-export-and-rgraph.md) guide.
+- **FFI, Go, WASM, Python & MCP parity (`rmatch-ffi`, `bindings/go`, `rmatch-wasm`, `rmatch-py`, `rmatch-service`)**:
+  - Added Tier B parity across C-ABI / Go / WASM (`warm`, `warm_hybrid`, `match_grouped`, lossless IEEE-754 `match_grouped_bits`/`match_batch_bits`, `top_clusters`, `explain_records`, domain presets, and `top_k == 0` support), `rmatch_match_batch` MCP tool (7 tools total), `rmatch-mcp` `--warm-hybrid`/`--warm`/`--no-warm`, and `Model.from_toml_str` / `Index.explain_records` in Python.
+
+### Fixed & Hardened
+- **Engine & Format Parity (`rmatch-core`)**:
+  - `INCOMPAT_FLAG_POD_TF` header bit gating zero-copy POD TF sections (`41`–`43`) so legacy readers fail closed; `wasm32`-safe checked header/section offset arithmetic; Windows atomic-rename & temp-handle drop-order fixes; `StreamingRmatchWriter` `Drop` cleanup on error.
+  - Sparse `O(k + |E|)` refinement for >256-node components (`anti_chaining`), `O(k)` `ConflictKeyGroups` for transitive `cannot-link`, single-pass external MinHash LSH hash table on disk, stratified weighted `LinkOnly` u-sampling, deterministic 80/20 holdout for semi-supervised EM, single-pass zero-alloc `monge_elkan` & `alias_best_match`, and exact Golden Record tie-breaker parity between in-memory and `--external`.
+- **IO, Service & CLI (`rmatch-io`, `rmatch-service`, `rmatch-cli`)**:
+  - Arrow `Decimal128`/`Decimal256`/`List`/`LargeList`/`FixedSizeList` ingest, multi-segment directory globs (`data/*/part_*.parquet`), golden column collision disambiguation (`attr_*`), and JSONL `rec_id`/case-insensitive key parity.
+  - RFC 9110 case-insensitive `Bearer` auth, OpenAPI 3.1 path/query parameters, Explorer UI Bearer token input & `group_by_cluster` toggle, and strict MCP argument validation.
+  - Strict CLI flag parsing (`--flag=value`, flag-value isolation), `--preset` across commands, multi-source `rmatch eval`, and exact streaming ground-truth F1 in `rmatch bench --external`.
+- **Benchmarks & Docs**:
+  - Fixed Splink 5.0 SQL transliteration & skew-guard methodology, refreshed `10M --external` and 5-suite open-dataset results, and synced crate READMEs and documentation.
+
 ## [0.1.0] - 2026-12-09
 
 Initial open-source release of `rmatch`.

@@ -22,7 +22,8 @@
       "title": "Service & Integrations",
       "items": [
         { "title": "HTTP Service & MCP", "file": "service.md", "slug": "http-service-and-mcp" },
-        { "title": "Language Bindings", "file": "language-bindings.md", "slug": "language-bindings" }
+        { "title": "Language Bindings", "file": "language-bindings.md", "slug": "language-bindings" },
+        { "title": "Graph Export & rgraph", "file": "graph-export-and-rgraph.md", "slug": "graph-export-and-rgraph" }
       ]
     },
     {

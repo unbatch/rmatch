@@ -28,6 +28,7 @@ __pycache__/
 *.html
 !crates/rmatch-wasm/demo/*.html
 !crates/rmatch-service/src/*.html
+!docs/assets/preview.html
 *.log
 .DS_Store
 Thumbs.db

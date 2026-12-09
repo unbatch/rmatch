@@ -14,7 +14,8 @@ It scales from zero-dependency browser WebAssembly deduplication to **billion-ro
 | Understand the external-memory pipeline, anti-chaining, and `RMATCH01` layout | [Architecture](architecture.md), [RMATCH01 Binary Format](rmatch01-binary-format.md) |
 | Deploy `rmatchd`, Bearer auth, hot-reload, Prometheus metrics, or MCP `2025-03-26` | [HTTP Service & MCP](service.md) |
 | Embed `rmatch` from Rust, Python (Arrow/Polars/DuckDB), C, Go, or WebAssembly | [Language Bindings](language-bindings.md) |
-| Review head-to-head `rmatch` vs `Splink 5.0` benchmarks and 1B-row projections | [Benchmarks & Scaling](benchmarks.md) |
+| Stream resolved entity graphs into `rgraph` or deduplicate EU TED procurement nodes | [Graph Export & rgraph](graph-export-and-rgraph.md) |
+| Review head-to-head `rmatch` vs `Splink 5.0` benchmarks and 10M / 1B-row scaling | [Benchmarks & Scaling](benchmarks.md) |
 | Review threat model, untrusted index checks, and production runbooks | [Security & Operations](security-and-operations.md) |
 | Track shipped milestones and Tier C plans | [Roadmap](roadmap.md) |
 

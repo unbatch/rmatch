@@ -195,7 +195,7 @@ All 10 commands of `rmatch`:
 
 ### `rmatch train` — Multi-Pass EM & Semi-Supervised Training
 ```bash
-rmatch train --input <FILE_OR_GLOB> [--model <MODEL.toml>] --out <TRAINED.toml> \
+rmatch train --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <NAME>] --out <TRAINED.toml> \
   [--labels <PAIRS.csv>] [--em-iters 25] [--sample-pairs 20000] [--memory-budget-mb 512]
 ```
 - Estimates `u` probabilities via random pair sampling (`--sample-pairs`) and `m` probabilities via Multi-Pass Expectation-Maximization (holding each blocking pass's columns fixed while updating the others).
@@ -203,7 +203,7 @@ rmatch train --input <FILE_OR_GLOB> [--model <MODEL.toml>] --out <TRAINED.toml> 
 
 ### `rmatch dedupe` — Batch Deduplication (In-Memory & `--external`)
 ```bash
-rmatch dedupe --input <FILE_OR_GLOB> [--model <MODEL.toml>] [--dataset <TAG>] \
+rmatch dedupe --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <NAME>] [--dataset <TAG>] \
   [--external] [--spill-dir <DIR>] [--threads <N>] \
   [--out-clusters <PATH>] [--out-pairs <PATH>] [--out-golden <PATH>] \
   [--out-index <PATH.rmatch>] [--emit-rgraph <PATH.rgraph>] [--report <PATH.html>] \
@@ -221,7 +221,7 @@ rmatch dedupe --input <FILE_OR_GLOB> [--model <MODEL.toml>] [--dataset <TAG>] \
 ### `rmatch link` — Cross-Source Record Linkage
 ```bash
 rmatch link --left <FILE> --right <FILE> [--left-source <NAME>] [--right-source <NAME>] \
-  [--model <MODEL.toml>] [--dataset <TAG>] \
+  [--model <MODEL.toml> | --preset <NAME>] [--dataset <TAG>] \
   [--out-pairs <PATH>] [--out-clusters <PATH>] [--out-golden <PATH>] \
   [--out-index <PATH.rmatch>] [--emit-rgraph <PATH.rgraph>] [--report <PATH.html>] \
   [--memory-budget-mb 512] [--force-spill] [--train-em]
@@ -230,7 +230,7 @@ Forces `link_mode = "link_only"` so only cross-source pairs (`left` × `right`) 
 
 ### `rmatch build-index` — Build Standalone `RMATCH01` Index
 ```bash
-rmatch build-index --input <FILE_OR_GLOB> [--model <MODEL.toml>] --out <INDEX.rmatch> \
+rmatch build-index --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <NAME>] --out <INDEX.rmatch> \
   [--dataset <TAG>] [--external] [--spill-dir <DIR>] [--memory-budget-mb 512] \
   [--force-spill] [--train-em]
 ```
@@ -265,7 +265,7 @@ Prints index provenance (dataset, record/cluster counts, mapped file bytes, bloc
 rmatch explain --index <INDEX.rmatch> --left <KEY_OR_ID> --right <KEY_OR_ID> [--trusted-open]
 
 # Two ad-hoc JSON records
-rmatch explain [--model <MODEL.toml>] --record-a '<JSON>' --record-b '<JSON>'
+rmatch explain [--model <MODEL.toml> | --preset <NAME>] --record-a '<JSON>' --record-b '<JSON>'
 ```
 Outputs the complete additive log2-odds Waterfall breakdown (`prior_log2_odds`, per-rule `bayes_factor_log2`, `tf_adjustment_log2`, `cumulative_log2_odds`, `veto_reason`, `match_probability`, `decision`).
 
