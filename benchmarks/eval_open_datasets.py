@@ -146,7 +146,7 @@ def pairwise_metrics(
         "tp": tp,
         "fp": fp,
         "fn": fn,
-        "blocking_recall": round(blocking_recall, 4),
+        "candidate_recall_at_review": round(blocking_recall, 4),
         "precision": round(prec, 4),
         "recall": round(rec, 4),
         "f1": round(f1, 4),
@@ -164,13 +164,22 @@ def pairwise_metrics(
 # ---------------------------------------------------------------------------
 
 
+def _sql_path(p: Path) -> str:
+    return str(p).replace("'", "''")
+
+
 def run_with_mem_stats(cmd: list[str], cwd: Path | None = None, timeout: float | None = None) -> tuple[float, float, float, str, str]:
-    """Run a subprocess, sampling peak RSS and private commit (MiB) at 5ms intervals."""
+    """Run a subprocess, sampling peak RSS and private memory (MiB) at 5ms intervals.
+
+    On Windows, records `peak_wset` (Peak Working Set / Total RSS) and `private` (Private Commit).
+    On Linux/macOS, records `rss` and `memory_full_info().uss` (Unique Set Size) when available.
+    """
     t0 = time.perf_counter()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
     peak_rss_bytes = 0
     peak_priv_bytes = 0
     stop = threading.Event()
+    is_win = sys.platform == "win32"
 
     def monitor() -> None:
         nonlocal peak_rss_bytes, peak_priv_bytes
@@ -189,7 +198,13 @@ def run_with_mem_stats(cmd: list[str], cwd: Path | None = None, timeout: float |
                         mi = cp.memory_info()
                         cur_rss += mi.rss
                         cur_peak += getattr(mi, "peak_wset", mi.rss)
-                        cur_priv += getattr(mi, "private", mi.rss)
+                        if is_win:
+                            cur_priv += getattr(mi, "private", mi.rss)
+                        else:
+                            try:
+                                cur_priv += cp.memory_full_info().uss
+                            except psutil.Error:
+                                cur_priv += mi.rss
                     except psutil.Error:
                         pass
                 peak_rss_bytes = max(peak_rss_bytes, cur_rss, cur_peak)
@@ -247,70 +262,79 @@ def run_splink_isolated(
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Cyrillic->Latin transliterator (for Suite 3 Splink+translit baseline)
-# ---------------------------------------------------------------------------
-
-_PY_TRANSLIT_MAP = str.maketrans(
-    {
-        "а": "a", "ә": "a", "б": "b", "в": "v", "г": "g", "ғ": "g", "ґ": "g",
-        "д": "d", "е": "e", "ё": "e", "є": "e", "ж": "zh", "з": "z", "и": "i",
-        "і": "i", "ї": "i", "й": "i", "к": "k", "қ": "k", "л": "l", "м": "m",
-        "н": "n", "ң": "n", "о": "o", "ө": "o", "п": "p", "р": "r", "с": "s",
-        "т": "t", "у": "u", "ұ": "u", "ү": "u", "ў": "u", "ф": "f", "х": "h",
-        "һ": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "", "ы": "i",
-        "ь": "", "э": "e", "ю": "yu", "я": "ya",
-    }
-)
-
-
-def py_translit(s: str) -> str:
-    if not s:
-        return ""
-    s = s.lower().translate(_PY_TRANSLIT_MAP)
-    s = re.sub(r"[^a-z0-9 ]+", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
-
-
-# ---------------------------------------------------------------------------
 # Online RMATCH01 index latency via rmatch_ffi shared library (ctypes)
 # ---------------------------------------------------------------------------
 
 
-def bench_rmatch_online_ffi(ffi_lib_path: Path, index_path: Path, sample_queries: list[dict[str, str]]) -> dict[str, Any]:
-    """Measure RMATCH01 mmap open latency and online match p50/p95/p99 via rmatch_ffi."""
+def bench_rmatch_online_ffi(
+    ffi_lib_path: Path,
+    index_path: Path,
+    sample_queries: list[dict[str, str]],
+    miss_queries: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Measure RMATCH01 mmap open, warm_hybrid, and grouped online match p50/p95/p99 via rmatch_ffi."""
+    import struct
+
     lib = ctypes.CDLL(str(ffi_lib_path))
     lib.rmatch_index_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
     lib.rmatch_index_open.restype = ctypes.c_void_p
     lib.rmatch_index_close.argtypes = [ctypes.c_void_p]
     lib.rmatch_index_close.restype = None
-    lib.rmatch_index_match_ppm_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
-    lib.rmatch_index_match_ppm_json.restype = ctypes.c_void_p
+    lib.rmatch_index_warm_hybrid.argtypes = [ctypes.c_void_p]
+    lib.rmatch_index_warm_hybrid.restype = None
+    lib.rmatch_index_match_grouped_bits_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+    ]
+    lib.rmatch_index_match_grouped_bits_json.restype = ctypes.c_void_p
     lib.rmatch_free_string.argtypes = [ctypes.c_void_p]
     lib.rmatch_free_string.restype = None
 
+    min_prob_bits = struct.unpack("<Q", struct.pack("<d", 0.5))[0]
     idx_bytes = str(index_path).encode("utf-8")
     t0 = time.perf_counter()
-    # VerifyMode::HeaderOnly (2) measures true <1ms mmap open; Structural (0) also verified
+    # VerifyMode::HeaderOnly (2) measures true <1ms mmap open
     handle = lib.rmatch_index_open(idx_bytes, 2)
     open_ms = (time.perf_counter() - t0) * 1000.0
     if not handle:
         raise RuntimeError(f"Failed to open RMATCH01 index: {index_path}")
 
     try:
-        # Warmup 5 queries
-        for q in sample_queries[:5]:
+        t_warm = time.perf_counter()
+        lib.rmatch_index_warm_hybrid(handle)
+        warm_hybrid_ms = (time.perf_counter() - t_warm) * 1000.0
+
+        # Separate warmup set (first 20 queries) from timed set so warmup never pollutes timed latencies
+        warmup_qs = sample_queries[:20]
+        timed_hits = sample_queries[20:220] if len(sample_queries) > 20 else sample_queries
+        if miss_queries:
+            # 75% hit + 25% synthetic miss workload
+            n_miss = max(1, len(timed_hits) // 3)
+            timed_qs: list[dict[str, str]] = []
+            mi = 0
+            for i, hq in enumerate(timed_hits[:150]):
+                timed_qs.append(hq)
+                if i % 3 == 2 and mi < min(n_miss, len(miss_queries)):
+                    timed_qs.append(miss_queries[mi])
+                    mi += 1
+        else:
+            timed_qs = timed_hits
+
+        for q in warmup_qs:
             raw = json.dumps(q).encode("utf-8")
-            ptr = lib.rmatch_index_match_ppm_json(handle, raw, 5, 500_000)
+            ptr = lib.rmatch_index_match_grouped_bits_json(handle, raw, 5, min_prob_bits, 1)
             if ptr:
                 lib.rmatch_free_string(ptr)
 
         lats_us: list[float] = []
         hits_found = 0
-        for q in sample_queries:
+        for q in timed_qs:
             raw = json.dumps(q).encode("utf-8")
             tq = time.perf_counter()
-            ptr = lib.rmatch_index_match_ppm_json(handle, raw, 5, 500_000)
+            ptr = lib.rmatch_index_match_grouped_bits_json(handle, raw, 5, min_prob_bits, 1)
             dt_us = (time.perf_counter() - tq) * 1_000_000.0
             lats_us.append(dt_us)
             if ptr:
@@ -330,7 +354,8 @@ def bench_rmatch_online_ffi(ffi_lib_path: Path, index_path: Path, sample_queries
     return {
         "index_mib": round(index_path.stat().st_size / (1024 * 1024), 2),
         "mmap_open_ms": round(open_ms, 3),
-        "queries": len(sample_queries),
+        "warm_hybrid_ms": round(warm_hybrid_ms, 3),
+        "queries": len(timed_qs),
         "hits_found": hits_found,
         "p50_us": pct(0.50),
         "p95_us": pct(0.95),
@@ -411,6 +436,7 @@ fields = [
 [[comparisons]]
 name = "first_name"
 column = "first_name"
+swap_column = "surname"
 normalizer = "ascii_fold"
 comparator = "jaro_winkler"
 [[comparisons.levels]]
@@ -433,6 +459,7 @@ u = 0.987
 [[comparisons]]
 name = "surname"
 column = "surname"
+swap_column = "first_name"
 normalizer = "ascii_fold"
 comparator = "jaro_winkler"
 [[comparisons.levels]]
@@ -569,6 +596,7 @@ fields = [
 [[comparisons]]
 name = "given_name"
 column = "given_name"
+swap_column = "surname"
 normalizer = "ascii_fold"
 comparator = "jaro_winkler"
 [[comparisons.levels]]
@@ -591,6 +619,7 @@ u = 0.988
 [[comparisons]]
 name = "surname"
 column = "surname"
+swap_column = "given_name"
 normalizer = "ascii_fold"
 comparator = "jaro_winkler"
 [[comparisons.levels]]
@@ -733,6 +762,7 @@ def run_suite_1(rmatch_bin: Path, data_dir: Path) -> dict[str, Any]:
 import json, sys, time, pandas as pd
 from splink import Linker, SettingsCreator, DuckDBAPI, block_on
 import splink.comparison_library as cl
+import splink.comparison_level_library as cll
 
 cfg = json.loads(open(sys.argv[1]).read())
 t0 = time.perf_counter()
@@ -925,46 +955,26 @@ max_block_size = 500
 name = "title"
 column = "title"
 normalizer = "ascii_fold"
-comparator = "jaro_winkler"
+comparator = "monge_elkan"
 [[comparisons.levels]]
 label = "exact"
-threshold = 0.98
+threshold = 0.96
 m = 0.72
 u = 0.0001
 [[comparisons.levels]]
-label = "high_jw"
-threshold = 0.88
+label = "high_me"
+threshold = 0.85
 m = 0.20
 u = 0.002
 [[comparisons.levels]]
-label = "med_jw"
-threshold = 0.75
+label = "med_me"
+threshold = 0.72
 m = 0.05
-u = 0.02
+u = 0.015
 [[comparisons.levels]]
 label = "else"
 m = 0.03
-u = 0.9779
-
-[[comparisons]]
-name = "title_tokens"
-column = "title"
-normalizer = "ascii_fold"
-comparator = "jaccard_tokens"
-[[comparisons.levels]]
-label = "exact_tok"
-threshold = 0.85
-m = 0.70
-u = 0.0002
-[[comparisons.levels]]
-label = "high_tok"
-threshold = 0.55
-m = 0.22
-u = 0.005
-[[comparisons.levels]]
-label = "else"
-m = 0.08
-u = 0.9948
+u = 0.9829
 
 [[comparisons]]
 name = "authors"
@@ -1041,6 +1051,7 @@ num_hashes = 48
 bands = 16
 shingle_k = 3
 max_block_size = 500
+stop_tokens = ["the", "for", "with", "and", "software", "edition", "new", "version"]
 
 [[blocking]]
 kind = "equi"
@@ -1122,21 +1133,21 @@ u = 0.98
 name = "price"
 column = "price"
 normalizer = "none"
-comparator = "numeric_tolerance"
+comparator = "relative_numeric_tolerance"
 [[comparisons.levels]]
-label = "within_5"
-threshold = 5.0
+label = "within_5pct"
+threshold = 0.05
 m = 0.45
 u = 0.04
 [[comparisons.levels]]
-label = "within_25"
-threshold = 25.0
+label = "within_15pct"
+threshold = 0.15
 m = 0.30
-u = 0.14
+u = 0.12
 [[comparisons.levels]]
 label = "else"
 m = 0.25
-u = 0.82
+u = 0.84
 """
 
 
@@ -1227,6 +1238,7 @@ def run_suite_2(rmatch_bin: Path, data_dir: Path) -> dict[str, Any]:
 import json, re, sys, time, pandas as pd
 from splink import Linker, SettingsCreator, DuckDBAPI, block_on
 import splink.comparison_library as cl
+import splink.comparison_level_library as cll
 
 cfg = json.loads(open(sys.argv[1]).read())
 t0 = time.perf_counter()
@@ -1277,10 +1289,17 @@ if cfg["kind"] == "biblio":
 else:
     dfl["price_f"] = pd.to_numeric(dfl["price"].replace("", None), errors="coerce")
     dfr["price_f"] = pd.to_numeric(dfr["price"].replace("", None), errors="coerce")
-    # Pick longest informative token (>= 4 chars) for fairer product blocking in SQL
+    # Pick longest informative token (>= 4 chars) & token arrays for fairer product linkage in Splink SQL
+    stop = {"the", "for", "with", "and", "software", "edition", "new", "version", "pro", "mac", "win", "pc"}
     for d in (dfl, dfr):
         d["t_long"] = d["title_norm"].map(
-            lambda x: max((w for w in x.split() if len(w) >= 4), key=len, default=None) if isinstance(x, str) else None
+            lambda x: max((w for w in x.split() if len(w) >= 4 and w not in stop), key=len, default=None) if isinstance(x, str) else None
+        )
+        d["t_toks"] = d["title_norm"].map(
+            lambda x: list(dict.fromkeys(w for w in x.split() if len(w) >= 2 and w not in stop)) if isinstance(x, str) else None
+        )
+        d["desc_toks"] = d["description"].map(
+            lambda x: list(dict.fromkeys(w for w in (norm_t(x) or "").split() if len(w) >= 4 and w not in stop))[:40] or None
         )
     settings = SettingsCreator(
         link_type="link_only",
@@ -1291,9 +1310,25 @@ else:
             block_on("t_long"),
         ],
         comparisons=[
-            cl.JaccardAtThresholds("title_norm", [0.6, 0.3]),
-            cl.JaroWinklerAtThresholds("title_norm", [0.92, 0.82]),
+            cl.ArrayIntersectAtSizes("t_toks", [4, 2, 1]),
+            cl.JaroWinklerAtThresholds("title_norm", [0.90, 0.80]),
+            cl.ArrayIntersectAtSizes("desc_toks", [5, 2]),
             cl.JaroWinklerAtThresholds("manufacturer", [0.85]),
+            cl.CustomComparison(
+                output_column_name="price_f",
+                comparison_levels=[
+                    cll.NullLevel("price_f"),
+                    cll.CustomLevel(
+                        "abs(price_f_l - price_f_r) / greatest(price_f_l, price_f_r, 1e-9) <= 0.05",
+                        label_for_charts="within_5pct",
+                    ),
+                    cll.CustomLevel(
+                        "abs(price_f_l - price_f_r) / greatest(price_f_l, price_f_r, 1e-9) <= 0.15",
+                        label_for_charts="within_15pct",
+                    ),
+                    cll.ElseLevel(),
+                ],
+            ),
         ],
     )
     api = DuckDBAPI()
@@ -1326,8 +1361,8 @@ open(sys.argv[2], "w").write(json.dumps({"elapsed_s": elapsed, "pairs": pairs}))
             "rmatch": {"time_s": round(rm_sec, 3), "peak_rss_mib": round(rm_rss, 1), **rm_acc},
             "splink": {"time_s": round(sp_out["elapsed_s"], 3), "wall_s": round(sp_wall, 3), "peak_rss_mib": round(sp_rss, 1), **sp_acc},
         }
-        print(f"  {tag:14s} | rmatch: {rm_sec:.2f}s, RSS={rm_rss:.0f} MiB, BlockRec={rm_acc['blocking_recall']:.4f} F1={rm_acc['f1']:.4f} PR-AUC={rm_acc['pr_auc']:.4f}")
-        print(f"  {tag:14s} | Splink: {sp_out['elapsed_s']:.2f}s, RSS={sp_rss:.0f} MiB, BlockRec={sp_acc['blocking_recall']:.4f} F1={sp_acc['f1']:.4f} PR-AUC={sp_acc['pr_auc']:.4f}")
+        print(f"  {tag:14s} | rmatch: {rm_sec:.2f}s, RSS={rm_rss:.0f} MiB, CandRec={rm_acc['candidate_recall_at_review']:.4f} F1={rm_acc['f1']:.4f} PR-AUC={rm_acc['pr_auc']:.4f}")
+        print(f"  {tag:14s} | Splink: {sp_out['elapsed_s']:.2f}s (wall {sp_wall:.2f}s), RSS={sp_rss:.0f} MiB, CandRec={sp_acc['candidate_recall_at_review']:.4f} F1={sp_acc['f1']:.4f} PR-AUC={sp_acc['pr_auc']:.4f}")
 
     return results
 
@@ -1382,25 +1417,25 @@ fields = [
 ]
 
 [[comparisons]]
-name = "name_jw"
+name = "name_me"
 column = "name"
 normalizer = "name_tokens"
-comparator = "jaro_winkler"
+comparator = "monge_elkan"
 [[comparisons.levels]]
 label = "exact"
-threshold = 0.99
+threshold = 0.96
 m = 0.55
 u = 0.0001
 tf_adjustment = true
 tf_weight = 0.6
 [[comparisons.levels]]
-label = "high_jw"
-threshold = 0.88
+label = "high_me"
+threshold = 0.86
 m = 0.30
 u = 0.002
 [[comparisons.levels]]
-label = "med_jw"
-threshold = 0.78
+label = "med_me"
+threshold = 0.76
 m = 0.10
 u = 0.02
 [[comparisons.levels]]
@@ -1409,24 +1444,24 @@ m = 0.05
 u = 0.9779
 
 [[comparisons]]
-name = "name_tok"
-column = "name"
-normalizer = "name_tokens"
-comparator = "jaccard_tokens"
+name = "aliases"
+column = "aliases"
+normalizer = "alias_kz_ru_lat"
+comparator = "alias_best_match"
 [[comparisons.levels]]
-label = "exact_tok"
-threshold = 0.95
+label = "exact_alias"
+threshold = 0.96
 m = 0.55
-u = 0.0001
+u = 0.0002
 [[comparisons.levels]]
-label = "high_tok"
-threshold = 0.55
-m = 0.30
+label = "high_alias"
+threshold = 0.86
+m = 0.25
 u = 0.004
 [[comparisons.levels]]
 label = "else"
-m = 0.15
-u = 0.9959
+m = 0.20
+u = 0.9958
 
 [[comparisons]]
 name = "dob"
@@ -1484,8 +1519,15 @@ u = 0.45
 def _extract_os_entity(ent: dict[str, Any]) -> dict[str, str]:
     props = ent.get("properties") or {}
     caption = str(ent.get("caption") or "").strip()
-    names = props.get("name") or []
-    name = caption if caption else (str(names[0]).strip() if names else "")
+    names = [str(x).strip() for x in (props.get("name") or []) if str(x).strip()]
+    name = caption if caption else (names[0] if names else "")
+    alias_vals: list[str] = []
+    for k in ("name", "alias", "weakAlias"):
+        for v in (props.get(k) or []):
+            sv = str(v).strip()
+            if sv and sv not in alias_vals:
+                alias_vals.append(sv)
+    aliases_json = json.dumps(alias_vals[:16], ensure_ascii=False) if alias_vals else ""
     dobs = props.get("birthDate") or props.get("incorporationDate") or []
     dob = str(dobs[0]).strip() if dobs else ""
     countries = props.get("country") or props.get("nationality") or []
@@ -1494,6 +1536,7 @@ def _extract_os_entity(ent: dict[str, Any]) -> dict[str, str]:
     return {
         "id": str(ent.get("id") or ""),
         "name": name,
+        "aliases": aliases_json,
         "dob": dob,
         "country": country,
         "schema": schema,
@@ -1511,8 +1554,8 @@ def _is_latin_only(s: str) -> bool:
 def run_suite_3(rmatch_bin: Path, data_dir: Path) -> dict[str, Any]:
     print("\n=== Suite 3: OpenSanctions pairs-20251209 Slice 3A (Strictly Cyrillic vs Latin) ===")
     gz_path = data_dir / "pairs-20251209.json.gz"
-    cache_pq = data_dir / "_slice3a_entities.parquet"
-    cache_gt = data_dir / "_slice3a_gt.json"
+    cache_pq = data_dir / "_slice3a_v2_entities.parquet"
+    cache_gt = data_dir / "_slice3a_v2_gt.json"
 
     if cache_pq.exists() and cache_gt.exists():
         ent_df = pd.read_parquet(cache_pq)
@@ -1614,6 +1657,14 @@ df["country_s"] = df["country"].replace("", None)
 df["name_tok1"] = df["name_cmp"].map(lambda x: x.split()[0] if isinstance(x, str) and x.split() else None)
 df["name_tok2"] = df["name_cmp"].map(lambda x: x.split()[-1] if isinstance(x, str) and len(x.split()) > 1 else None)
 
+# Fair SQL skew guard matching rmatch's max_block_size=500 so Splink does not blow up on common tokens/prefixes
+if cfg.get("skew_guard", True):
+    for col in ("name_p4", "name_tok1", "name_tok2"):
+        vc = df[col].value_counts()
+        skewed = set(vc[vc > 500].index)
+        if skewed:
+            df.loc[df[col].isin(skewed), col] = None
+
 settings = SettingsCreator(
     link_type="dedupe_only",
     unique_id_column_name="id",
@@ -1650,18 +1701,18 @@ for r in preds.itertuples(index=False):
 open(sys.argv[2], "w").write(json.dumps({"elapsed_s": elapsed, "pairs": pairs}))
 """
         sp_raw_wall, sp_raw_rss, sp_raw_out = run_splink_isolated(
-            splink_s3_script, {"parquet": str(cache_pq), "translit": False}
+            splink_s3_script, {"parquet": str(cache_pq), "translit": False, "skew_guard": True}
         )
         sp_raw_acc = pairwise_metrics([((a, b), p) for a, b, p in sp_raw_out["pairs"]], gt_pos, threshold=0.80, gt_neg=gt_neg)
 
         sp_tr_wall, sp_tr_rss, sp_tr_out = run_splink_isolated(
-            splink_s3_script, {"parquet": str(cache_pq), "translit": True}
+            splink_s3_script, {"parquet": str(cache_pq), "translit": True, "skew_guard": True}
         )
         sp_tr_acc = pairwise_metrics([((a, b), p) for a, b, p in sp_tr_out["pairs"]], gt_pos, threshold=0.80, gt_neg=gt_neg)
 
-    print(f"  rmatch (out-of-box)    | {rm_sec:.2f}s, RSS={rm_rss:.0f} MiB, BlockRec={rm_acc['blocking_recall']:.4f}, F1={rm_acc['f1']:.4f}, PR-AUC={rm_acc['pr_auc']:.4f}, Spec={rm_acc['hard_neg_specificity']:.4f}")
-    print(f"  Splink 5 (out-of-box)  | {sp_raw_out['elapsed_s']:.2f}s, RSS={sp_raw_rss:.0f} MiB, BlockRec={sp_raw_acc['blocking_recall']:.4f}, F1={sp_raw_acc['f1']:.4f}, PR-AUC={sp_raw_acc['pr_auc']:.4f}, Spec={sp_raw_acc['hard_neg_specificity']:.4f}")
-    print(f"  Splink 5 + Py translit | {sp_tr_out['elapsed_s']:.2f}s, RSS={sp_tr_rss:.0f} MiB, BlockRec={sp_tr_acc['blocking_recall']:.4f}, F1={sp_tr_acc['f1']:.4f}, PR-AUC={sp_tr_acc['pr_auc']:.4f}, Spec={sp_tr_acc['hard_neg_specificity']:.4f}")
+    print(f"  rmatch (out-of-box)    | {rm_sec:.2f}s, RSS={rm_rss:.0f} MiB, CandRec={rm_acc['candidate_recall_at_review']:.4f}, F1={rm_acc['f1']:.4f}, PR-AUC={rm_acc['pr_auc']:.4f}, Spec={rm_acc['hard_neg_specificity']:.4f}")
+    print(f"  Splink 5 (raw+skewgrd) | {sp_raw_out['elapsed_s']:.2f}s (wall {sp_raw_wall:.2f}s), RSS={sp_raw_rss:.0f} MiB, CandRec={sp_raw_acc['candidate_recall_at_review']:.4f}, F1={sp_raw_acc['f1']:.4f}, PR-AUC={sp_raw_acc['pr_auc']:.4f}, Spec={sp_raw_acc['hard_neg_specificity']:.4f}")
+    print(f"  Splink 5 + Py translit | {sp_tr_out['elapsed_s']:.2f}s (wall {sp_tr_wall:.2f}s), RSS={sp_tr_rss:.0f} MiB, CandRec={sp_tr_acc['candidate_recall_at_review']:.4f}, F1={sp_tr_acc['f1']:.4f}, PR-AUC={sp_tr_acc['pr_auc']:.4f}, Spec={sp_tr_acc['hard_neg_specificity']:.4f}")
 
     return {
         "entities": len(ent_df),
@@ -1829,7 +1880,7 @@ u = 0.995
 
 def _prepare_musicbrainz_parquet(dapo_path: Path, out_pq: Path, out_gt_pq: Path) -> int:
     if out_pq.exists() and out_gt_pq.exists():
-        return int(duckdb.sql(f"SELECT COUNT(*) FROM read_parquet('{out_pq}')").fetchall()[0][0])
+        return int(duckdb.sql(f"SELECT COUNT(*) FROM read_parquet('{_sql_path(out_pq)}')").fetchall()[0][0])
     con = duckdb.connect()
     # Read with DuckDB auto CSV (handles quotes, empty fields, UTF-8 cleanly and fast!)
     con.execute(
@@ -1844,21 +1895,21 @@ def _prepare_musicbrainz_parquet(dapo_path: Path, out_pq: Path, out_gt_pq: Path)
                 COALESCE(CAST(album AS VARCHAR), '') AS album,
                 COALESCE(CAST(year AS VARCHAR), '') AS year,
                 COALESCE(CAST(language AS VARCHAR), '') AS language
-            FROM read_csv('{dapo_path}', header=true, all_varchar=true, ignore_errors=true)
+            FROM read_csv('{_sql_path(dapo_path)}', header=true, all_varchar=true, ignore_errors=true)
             WHERE TID IS NOT NULL
-        ) TO '{out_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
+        ) TO '{_sql_path(out_pq)}' (FORMAT PARQUET, COMPRESSION ZSTD);
         """
     )
     con.execute(
         f"""
         COPY (
             SELECT CAST(TID AS VARCHAR) AS TID, CAST(CID AS VARCHAR) AS CID
-            FROM read_csv('{dapo_path}', header=true, all_varchar=true, ignore_errors=true)
+            FROM read_csv('{_sql_path(dapo_path)}', header=true, all_varchar=true, ignore_errors=true)
             WHERE TID IS NOT NULL
-        ) TO '{out_gt_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
+        ) TO '{_sql_path(out_gt_pq)}' (FORMAT PARQUET, COMPRESSION ZSTD);
         """
     )
-    return int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_pq}')").fetchall()[0][0])
+    return int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{_sql_path(out_pq)}')").fetchall()[0][0])
 
 
 def run_suite_4(rmatch_bin: Path, ffi_lib: Path, data_dir: Path) -> dict[str, Any]:
@@ -1882,8 +1933,8 @@ def run_suite_4(rmatch_bin: Path, ffi_lib: Path, data_dir: Path) -> dict[str, An
             out_cl = td_p / "clusters.parquet"
             out_idx = td_p / f"{tag}.rmatch"
 
-            # 4A: rmatch in-memory (+ build RMATCH01 index separately so dedupe time is pure!)
-            rm_sec, rm_rss, _, _ = run_with_rss([
+            # 4A: rmatch in-memory (with full memory stats including private heap)
+            rm_sec, rm_rss, rm_priv, _, _ = run_with_mem_stats([
                 str(rmatch_bin), "dedupe",
                 "--input", str(clean_pq),
                 "--model", str(model_p),
@@ -1894,14 +1945,48 @@ def run_suite_4(rmatch_bin: Path, ffi_lib: Path, data_dir: Path) -> dict[str, An
             pred_map = dict(zip(cl_df["record_key"].astype(str), cl_df["cluster_id"].astype(int)))
             rm_acc = cluster_f1_contingency(truth_ids, [pred_map[k] for k in tids])
 
-            # 4B: rmatch --external (disk-backed bounded RAM pipeline)
+            # 4A-spill: Verify --force-spill parity on 200K
+            spill_parity_ok: bool | None = None
+            if tag == "musicbrainz_200k":
+                out_cl_spill = td_p / "clusters_spill.parquet"
+                run_with_mem_stats([
+                    str(rmatch_bin), "dedupe",
+                    "--input", str(clean_pq),
+                    "--model", str(model_p),
+                    "--out-clusters", str(out_cl_spill),
+                    "--train-em",
+                    "--force-spill",
+                    "--memory-budget-mb", "16",
+                ])
+                cl_sp_df = pd.read_parquet(out_cl_spill)
+                pred_sp_map = dict(zip(cl_sp_df["record_key"].astype(str), cl_sp_df["cluster_id"].astype(int)))
+                sp_parity_acc = cluster_f1_contingency(truth_ids, [pred_sp_map[k] for k in tids])
+                spill_parity_ok = (sp_parity_acc["f1"] == rm_acc["f1"] and sp_parity_acc["tp"] == rm_acc["tp"])
+
+            # Train EM model once on a representative sample so --external uses calibrated m/u probabilities
+            trained_model_p = td_p / "mb_trained.toml"
+            train_sample_pq = clean_pq
+            if n_rows > 200_000:
+                train_sample_pq = td_p / "train_sample.parquet"
+                duckdb.sql(
+                    f"COPY (SELECT * FROM read_parquet('{_sql_path(clean_pq)}') USING SAMPLE 100000 ROWS (reservoir, 42)) "
+                    f"TO '{_sql_path(train_sample_pq)}' (FORMAT PARQUET);"
+                )
+            train_sec, _, _, _, _ = run_with_mem_stats([
+                str(rmatch_bin), "train",
+                "--input", str(train_sample_pq),
+                "--model", str(model_p),
+                "--out", str(trained_model_p),
+            ])
+
+            # 4B: rmatch --external (disk-backed bounded RAM pipeline using EM-trained model)
             out_cl_ext = td_p / "clusters_external.parquet"
             ext_budget = "64" if tag == "musicbrainz_200k" else "128"
             ext_sec, ext_rss, ext_priv, _, _ = run_with_mem_stats([
                 str(rmatch_bin), "dedupe",
                 "--external",
                 "--input", str(clean_pq),
-                "--model", str(model_p),
+                "--model", str(trained_model_p),
                 "--out-clusters", str(out_cl_ext),
                 "--memory-budget-mb", ext_budget,
             ])
@@ -1909,23 +1994,28 @@ def run_suite_4(rmatch_bin: Path, ffi_lib: Path, data_dir: Path) -> dict[str, An
             pred_ext_map = dict(zip(cl_ext_df["record_key"].astype(str), cl_ext_df["cluster_id"].astype(int)))
             rm_ext_acc = cluster_f1_contingency(truth_ids, [pred_ext_map[k] for k in tids])
 
-            # 4C: Build real RMATCH01 index (streaming --external) & measure mmap open + online match p50/p95/p99
+            # 4C: Build real RMATCH01 index (streaming --external with explicit budget) & measure mmap open + warm_hybrid + online match
             idx_sec, idx_rss, idx_priv, _, _ = run_with_mem_stats([
                 str(rmatch_bin), "build-index",
                 "--external",
                 "--input", str(clean_pq),
-                "--model", str(model_p),
+                "--model", str(trained_model_p),
                 "--out", str(out_idx),
                 "--dataset", tag,
+                "--memory-budget-mb", ext_budget,
             ])
             sample_df = duckdb.sql(
-                f"SELECT title, artist, album, number, year, length FROM read_parquet('{clean_pq}') USING SAMPLE 200 ROWS (reservoir, 42)"
+                f"SELECT title, artist, album, number, year, length FROM read_parquet('{_sql_path(clean_pq)}') USING SAMPLE 220 ROWS (reservoir, 42)"
             ).df()
             sample_queries = [
                 {k: str(v) for k, v in row.items() if v}
                 for row in sample_df.to_dict(orient="records")
             ]
-            online_stats = bench_rmatch_online_ffi(ffi_lib, out_idx, sample_queries)
+            miss_queries = [
+                {"title": f"Unmatched Track Zyxwvu {i}", "artist": f"Unknown Artist {i}", "album": "NoSuchAlbum", "year": "1901"}
+                for i in range(60)
+            ]
+            online_stats = bench_rmatch_online_ffi(ffi_lib, out_idx, sample_queries, miss_queries=miss_queries)
             online_stats["build_s"] = round(idx_sec, 3)
             online_stats["build_peak_rss_mib"] = round(idx_rss, 1)
             online_stats["build_peak_private_mib"] = round(idx_priv, 1)
@@ -2020,10 +2110,13 @@ open(sys.argv[2], "w").write(json.dumps({"elapsed_s": elapsed}))
                 "time_s": round(rm_sec, 3),
                 "rec_per_sec": round(n_rows / rm_sec, 1),
                 "peak_rss_mib": round(rm_rss, 1),
+                "peak_private_mib": round(rm_priv, 1),
+                "force_spill_parity_ok": spill_parity_ok,
                 **rm_acc,
             },
             "rmatch_external": {
                 "time_s": round(ext_sec, 3),
+                "train_sample_s": round(train_sec, 3),
                 "rec_per_sec": round(n_rows / ext_sec, 1),
                 "peak_rss_mib": round(ext_rss, 1),
                 "peak_private_mib": round(ext_priv, 1),
@@ -2040,10 +2133,10 @@ open(sys.argv[2], "w").write(json.dumps({"elapsed_s": elapsed}))
             },
             "rmatch01_online": online_stats,
         }
-        print(f"  {tag:16s} | rmatch       : {rm_sec:6.2f}s ({n_rows/rm_sec:9,.0f} rec/s), RSS={rm_rss:6.0f} MiB, F1={rm_acc['f1']:.4f} (P={rm_acc['precision']:.4f} R={rm_acc['recall']:.4f})")
-        print(f"  {tag:16s} | rmatch --ext : {ext_sec:6.2f}s ({n_rows/ext_sec:9,.0f} rec/s), Priv={ext_priv:5.0f} MiB / RSS={ext_rss:6.0f} MiB, F1={rm_ext_acc['f1']:.4f} (P={rm_ext_acc['precision']:.4f} R={rm_ext_acc['recall']:.4f})")
-        print(f"  {tag:16s} | Splink 5.0   : {sp_out['elapsed_s']:6.2f}s ({n_rows/sp_out['elapsed_s']:9,.0f} rec/s), RSS={sp_rss:6.0f} MiB, F1={sp_acc['f1']:.4f} (P={sp_acc['precision']:.4f} R={sp_acc['recall']:.4f})")
-        print(f"  {tag:16s} | RMATCH01     : {online_stats['index_mib']:.1f} MiB (build {idx_sec:.2f}s), mmap open={online_stats['mmap_open_ms']:.3f} ms, match p50={online_stats['p50_us']:.1f} µs / p95={online_stats['p95_us']:.1f} µs / p99={online_stats['p99_us']:.1f} µs")
+        print(f"  {tag:16s} | rmatch       : {rm_sec:6.2f}s ({n_rows/rm_sec:9,.0f} rec/s), Priv={rm_priv:5.0f} / RSS={rm_rss:6.0f} MiB, F1={rm_acc['f1']:.4f} (P={rm_acc['precision']:.4f} R={rm_acc['recall']:.4f}) spill_parity={spill_parity_ok}")
+        print(f"  {tag:16s} | rmatch --ext : {ext_sec:6.2f}s (+{train_sec:.2f}s train, {n_rows/ext_sec:9,.0f} rec/s), Priv={ext_priv:5.0f} / RSS={ext_rss:6.0f} MiB, F1={rm_ext_acc['f1']:.4f} (P={rm_ext_acc['precision']:.4f} R={rm_ext_acc['recall']:.4f})")
+        print(f"  {tag:16s} | Splink 5.0   : {sp_out['elapsed_s']:6.2f}s (wall {sp_wall:.2f}s, {n_rows/sp_out['elapsed_s']:9,.0f} rec/s), Priv={sp_out.get('peak_private_mib', sp_rss):5.0f} / RSS={sp_rss:6.0f} MiB, F1={sp_acc['f1']:.4f} (P={sp_acc['precision']:.4f} R={sp_acc['recall']:.4f})")
+        print(f"  {tag:16s} | RMATCH01     : {online_stats['index_mib']:.1f} MiB (build {idx_sec:.2f}s), open={online_stats['mmap_open_ms']:.3f} ms, warm_hybrid={online_stats['warm_hybrid_ms']:.2f} ms, match p50={online_stats['p50_us']:.1f} µs / p99={online_stats['p99_us']:.1f} µs")
 
     return results
 
@@ -2154,12 +2247,12 @@ u = 0.88
 def _generate_synthetic_scale_parquet(n_rows: int, out_pq: Path, out_gt_pq: Path) -> None:
     """Generate deterministic realistic noisy cross-script (Cyrillic/Latin) person dataset via DuckDB."""
     if out_pq.exists() and out_gt_pq.exists():
-        cur = int(duckdb.sql(f"SELECT COUNT(*) FROM read_parquet('{out_pq}')").fetchall()[0][0])
+        cur = int(duckdb.sql(f"SELECT COUNT(*) FROM read_parquet('{_sql_path(out_pq)}')").fetchall()[0][0])
         if cur == n_rows:
             return
     con = duckdb.connect()
     # ~44% singletons, ~56% in 2-record duplicate clusters with independent hashed names, patronymics, DOB, phone & city
-    # (40*40*20 = 32,000 full names x 16,800 independent DOBs = 537M distinct (name, dob) combos -> realistic density)
+    # (20*20*20*100 = 800,000 full names x 55*12*28 = 18,480 independent DOBs -> 14.78B distinct (name, dob) combos)
     n_entities = int(n_rows * 0.72)
     con.execute(
         f"""
@@ -2232,10 +2325,10 @@ def _generate_synthetic_scale_parquet(n_rows: int, out_pq: Path, out_gt_pq: Path
         """
     )
     con.execute(
-        f"COPY (SELECT id, full_name, dob, phone, city FROM raw_gen) TO '{out_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);"
+        f"COPY (SELECT id, full_name, dob, phone, city FROM raw_gen) TO '{_sql_path(out_pq)}' (FORMAT PARQUET, COMPRESSION ZSTD);"
     )
     con.execute(
-        f"COPY (SELECT id, true_entity_id FROM raw_gen) TO '{out_gt_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);"
+        f"COPY (SELECT id, true_entity_id FROM raw_gen) TO '{_sql_path(out_gt_pq)}' (FORMAT PARQUET, COMPRESSION ZSTD);"
     )
 
 
@@ -2250,19 +2343,33 @@ import splink.comparison_library as cl
 cfg = json.loads(open(sys.argv[1]).read())
 t0 = time.perf_counter()
 con = duckdb.connect()
-# Pre-normalize phone/name/dob in DuckDB SQL (translit Cyrillic->Latin + last-10 digits) so Splink has a fair chance
+
+def sql_translit(col: str) -> str:
+    expr = f"lower(trim({col}))"
+    for src, dst in (("ж","zh"),("ч","ch"),("ш","sh"),("щ","sh"),("ю","yu"),("я","ya"),("ц","ts")):
+        expr = f"replace({expr}, '{src}', '{dst}')"
+    return (
+        f"translate({expr}, "
+        "'аәбвгғдеёзиійкқлмнңоөпрстуұүфхһыьъэ', "
+        "'aabvggdeeziikklmnnooprstuuufhhie')"
+    )
+
+# Real DuckDB SQL Cyrillic->Latin transliteration + phone-10 normalization + skew guard so Splink gets a fair apples-to-apples baseline
+pq_sql = cfg["parquet"].replace("'", "''")
 con.execute(f'''
     CREATE TABLE recs_raw AS
-    SELECT
-        id,
-        lower(trim(full_name)) AS full_name,
-        dob,
-        CASE WHEN length(regexp_replace(phone, '[^0-9]', '', 'g')) >= 10
-             THEN right(regexp_replace(phone, '[^0-9]', '', 'g'), 10)
-             ELSE NULL END AS phone10,
-        lower(trim(city)) AS city,
-        substr(lower(trim(full_name)), 1, 8) AS name_p8
-    FROM read_parquet('{cfg["parquet"]}')
+    WITH folded AS (
+        SELECT
+            id,
+            {sql_translit("full_name")} AS full_name,
+            dob,
+            CASE WHEN length(regexp_replace(phone, '[^0-9]', '', 'g')) >= 10
+                 THEN right(regexp_replace(phone, '[^0-9]', '', 'g'), 10)
+                 ELSE NULL END AS phone10,
+            {sql_translit("city")} AS city
+        FROM read_parquet('{pq_sql}')
+    )
+    SELECT id, full_name, dob, phone10, city, substr(full_name, 1, 8) AS name_p8 FROM folded
 ''')
 con.execute('''
     CREATE TABLE recs AS
@@ -2336,7 +2443,7 @@ open(sys.argv[2], "w").write(json.dumps({"elapsed_s": elapsed}))
             pred_map = dict(zip(cl_df["record_key"].astype(str), cl_df["cluster_id"].astype(int)))
             rm_acc = cluster_f1_contingency(truth_ids, [pred_map[k] for k in rids])
 
-            # 5B: Streaming RMATCH01 index + HeaderOnly mmap open + online FFI match
+            # 5B: Streaming RMATCH01 index + HeaderOnly mmap open + warm_hybrid + online FFI match
             idx_sec, idx_rss, idx_priv, _, _ = run_with_mem_stats([
                 str(rmatch_bin), "build-index",
                 "--external",
@@ -2344,15 +2451,20 @@ open(sys.argv[2], "w").write(json.dumps({"elapsed_s": elapsed}))
                 "--model", str(model_p),
                 "--out", str(out_idx),
                 "--dataset", tag,
+                "--memory-budget-mb", str(budget_mb),
             ])
             sample_df = duckdb.sql(
-                f"SELECT full_name, dob, phone, city FROM read_parquet('{in_pq}') USING SAMPLE 200 ROWS (reservoir, 42)"
+                f"SELECT full_name, dob, phone, city FROM read_parquet('{_sql_path(in_pq)}') USING SAMPLE 220 ROWS (reservoir, 42)"
             ).df()
             sample_queries = [
                 {k: str(v) for k, v in row.items() if v}
                 for row in sample_df.to_dict(orient="records")
             ]
-            online_stats = bench_rmatch_online_ffi(ffi_lib, out_idx, sample_queries)
+            miss_queries = [
+                {"full_name": f"Unmatched QueryPerson{i} Zyxwvu", "dob": "1941-01-01", "phone": f"+7799{1000000 + i}", "city": "Kokshetau"}
+                for i in range(60)
+            ]
+            online_stats = bench_rmatch_online_ffi(ffi_lib, out_idx, sample_queries, miss_queries=miss_queries)
             online_stats["build_s"] = round(idx_sec, 3)
             online_stats["build_peak_rss_mib"] = round(idx_rss, 1)
             online_stats["build_peak_private_mib"] = round(idx_priv, 1)
@@ -2419,7 +2531,13 @@ def download_datasets(data_dir: Path, suites: set[int]) -> None:
             continue
         url = DATASET_URLS[fname]
         print(f"Downloading {fname} from {url} ...")
-        subprocess.check_call([curl_bin, "-sSL", "-o", str(dest), url])
+        tmp_dest = dest.with_suffix(dest.suffix + ".part")
+        try:
+            subprocess.check_call([curl_bin, "-fsSL", "-o", str(tmp_dest), url])
+            tmp_dest.replace(dest)
+        except Exception:
+            tmp_dest.unlink(missing_ok=True)
+            raise
 
 
 def main() -> int:
@@ -2429,6 +2547,8 @@ def main() -> int:
     ap.add_argument("--data-dir", type=Path, required=True, help="Directory holding downloaded open datasets")
     ap.add_argument("--suites", type=str, default="1,2,3,4,5", help="Comma-separated suites to run (1,2,3,4,5)")
     ap.add_argument("--download", action="store_true", help="Download missing datasets via curl")
+    ap.add_argument("--rmatch-bin", type=Path, default=None, help="Path to rmatch release CLI binary")
+    ap.add_argument("--ffi-lib", type=Path, default=None, help="Path to rmatch_ffi shared library")
     ap.add_argument("--out-json", type=Path, default=None, help="Optional path to write full JSON results")
     args = ap.parse_args()
 
@@ -2439,10 +2559,14 @@ def main() -> int:
     root = Path(__file__).resolve().parent.parent
     exe = "rmatch.exe" if sys.platform == "win32" else "rmatch"
     ffi_name = "rmatch_ffi.dll" if sys.platform == "win32" else ("librmatch_ffi.dylib" if sys.platform == "darwin" else "librmatch_ffi.so")
-    rmatch_bin = root / "target" / "release" / exe
-    ffi_lib = root / "target" / "release" / ffi_name
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
+    rmatch_bin = args.rmatch_bin or (target_dir / "release" / exe)
+    ffi_lib = args.ffi_lib or (target_dir / "release" / ffi_name)
     if not rmatch_bin.exists():
         print(f"ERROR: {rmatch_bin} not found. Run `cargo build --release -p rmatch-cli -p rmatch-ffi`.", file=sys.stderr)
+        return 1
+    if (4 in suites or 5 in suites) and not ffi_lib.exists():
+        print(f"ERROR: {ffi_lib} not found. Run `cargo build --release -p rmatch-cli -p rmatch-ffi`.", file=sys.stderr)
         return 1
 
     import splink
