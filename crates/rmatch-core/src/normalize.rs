@@ -437,7 +437,9 @@ fn canonicalize_latin_digraphs(s: &str) -> String {
             }
             i += 1;
         } else if b >= 0x80 {
-            let ch = s[i..].chars().next().unwrap();
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         } else {

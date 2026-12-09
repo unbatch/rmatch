@@ -1,7 +1,5 @@
 //! Flat C-ABI (`cdylib`) over `rmatch-core` for C, C++, Go (`syscall.LazyDLL` / `cgo`), and other FFI callers.
 
-#![allow(unsafe_code, clippy::missing_safety_doc)]
-
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,13 +16,12 @@ use rmatch_core::storage::ClusterId;
 pub const RMATCH_ABI_VERSION: u32 = 1;
 
 thread_local! {
-    #[allow(clippy::missing_const_for_thread_local)]
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
 fn set_last_error(msg: impl Into<String>) {
     let s = msg.into().replace('\0', " ");
-    let cs = CString::new(s).unwrap_or_else(|_| CString::new("unknown error").unwrap());
+    let cs = CString::new(s).unwrap_or_else(|_| c"unknown error".to_owned());
     LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(cs));
 }
 
@@ -43,11 +40,16 @@ fn to_owned_cstr(s: &str) -> *mut c_char {
     }
 }
 
+/// Convert a nullable NUL-terminated UTF-8 C string pointer to `&str`.
+///
+/// # Safety
+/// If `p` is non-null, it must point to a valid NUL-terminated C string that remains immutable
+/// for the lifetime `'a`.
 unsafe fn read_cstr<'a>(p: *const c_char, label: &str) -> Result<&'a str, String> {
     if p.is_null() {
         return Err(format!("null pointer for {label}"));
     }
-    // SAFETY: caller guarantees valid null-terminated UTF-8 C string.
+    // SAFETY: `p` is non-null and the caller guarantees a valid NUL-terminated C string alive for `'a`.
     unsafe { CStr::from_ptr(p) }.to_str().map_err(|e| format!("invalid UTF-8 for {label}: {e}"))
 }
 
@@ -66,11 +68,13 @@ pub struct RmatchIndexHandle {
     index: RmatchIndex,
 }
 
+/// Return the `rmatch-ffi` C-ABI version (`RMATCH_ABI_VERSION`).
 #[unsafe(no_mangle)]
 pub extern "C" fn rmatch_abi_version() -> u32 {
     RMATCH_ABI_VERSION
 }
 
+/// Return a pointer to the last thread-local error message, or NULL if none.
 #[unsafe(no_mangle)]
 pub extern "C" fn rmatch_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
@@ -79,20 +83,32 @@ pub extern "C" fn rmatch_last_error() -> *const c_char {
     })
 }
 
+/// Free a heap-allocated C string previously returned by this library.
+///
+/// # Safety
+/// `ptr` must either be NULL or a pointer previously returned by an `rmatch_*` function and not
+/// already freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        // SAFETY: `ptr` must have been allocated by `CString::into_raw` inside this library.
-        unsafe {
-            let _ = CString::from_raw(ptr);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is non-null and caller guarantees it came from `CString::into_raw` in this library.
+            unsafe {
+                let _ = CString::from_raw(ptr);
+            }
         }
-    }
+    }));
 }
 
+/// Open an `RMATCH01` binary index file from disk via zero-copy `mmap`.
+///
+/// # Safety
+/// If `path` is non-null, it must point to a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_open(path: *const c_char, verify_mode: u32) -> *mut RmatchIndexHandle {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<RmatchIndexHandle, String> {
+        // SAFETY: caller guarantees `path` is NULL or a valid NUL-terminated C string for this call.
         let path_str = unsafe { read_cstr(path, "path") }?;
         let mode = parse_verify_mode(verify_mode)?;
         let index = RmatchIndex::open(Path::new(path_str), mode).map_err(|e| e.to_string())?;
@@ -111,6 +127,10 @@ pub unsafe extern "C" fn rmatch_index_open(path: *const c_char, verify_mode: u32
     }
 }
 
+/// Open an `RMATCH01` binary index from an in-memory byte buffer.
+///
+/// # Safety
+/// When `len > 0`, `data` must point to at least `len` initialized, readable bytes for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_open_bytes(
     data: *const u8,
@@ -151,34 +171,59 @@ pub unsafe extern "C" fn rmatch_index_open_bytes(
     }
 }
 
+/// Close and free an [`RmatchIndexHandle`] previously created by `rmatch_index_open*`.
+///
+/// # Safety
+/// `handle` must either be NULL or a live pointer returned by `rmatch_index_open` / `rmatch_index_open_bytes`
+/// that has no concurrent readers and has not already been closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_close(handle: *mut RmatchIndexHandle) {
-    if !handle.is_null() {
-        // SAFETY: `handle` was allocated by `Box::into_raw` in `rmatch_index_open*`.
-        unsafe {
-            let _ = Box::from_raw(handle);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: `handle` is non-null and caller guarantees exclusive ownership from `Box::into_raw`.
+            unsafe {
+                let _ = Box::from_raw(handle);
+            }
         }
-    }
+    }));
 }
 
+/// Return the number of records in the index, or `0` if `handle` is NULL.
+///
+/// # Safety
+/// `handle` must either be NULL or point to a valid, live [`RmatchIndexHandle`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_record_count(handle: *const RmatchIndexHandle) -> u32 {
-    if handle.is_null() {
-        return 0;
-    }
-    // SAFETY: caller passes a valid non-null handle.
-    unsafe { (*handle).index.record_count() as u32 }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+        unsafe { (*handle).index.provenance.record_count }
+    }))
+    .unwrap_or(0)
 }
 
+/// Return the number of resolved clusters in the index, or `0` if `handle` is NULL.
+///
+/// # Safety
+/// `handle` must either be NULL or point to a valid, live [`RmatchIndexHandle`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_cluster_count(handle: *const RmatchIndexHandle) -> u32 {
-    if handle.is_null() {
-        return 0;
-    }
-    // SAFETY: caller passes a valid non-null handle.
-    unsafe { (*handle).index.cluster_count() as u32 }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+        unsafe { (*handle).index.provenance.cluster_count }
+    }))
+    .unwrap_or(0)
 }
 
+/// Serialize index provenance, schema, and cluster summary as a newly allocated JSON C string.
+///
+/// # Safety
+/// `handle` must either be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_stats_json(handle: *const RmatchIndexHandle) -> *mut c_char {
     clear_last_error();
@@ -186,6 +231,7 @@ pub unsafe extern "C" fn rmatch_index_stats_json(handle: *const RmatchIndexHandl
         if handle.is_null() {
             return Err("null index handle".to_string());
         }
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let obj = serde_json::json!({
             "provenance": idx.provenance,
@@ -209,22 +255,40 @@ pub unsafe extern "C" fn rmatch_index_stats_json(handle: *const RmatchIndexHandl
     }
 }
 
+/// Prefault all hot index arrays into RAM.
+///
+/// # Safety
+/// `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_warm(handle: *const RmatchIndexHandle) {
-    if !handle.is_null() {
-        // SAFETY: caller passes a valid non-null handle.
-        unsafe { (*handle).index.warm() };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+            unsafe { (*handle).index.warm() };
+        }
+    }));
 }
 
+/// Advise random access on cold blobs and prefault hot fence/TF headers.
+///
+/// # Safety
+/// `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_warm_hybrid(handle: *const RmatchIndexHandle) {
-    if !handle.is_null() {
-        // SAFETY: caller passes a valid non-null handle.
-        unsafe { (*handle).index.warm_hybrid() };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+            unsafe { (*handle).index.warm_hybrid() };
+        }
+    }));
 }
 
+/// Match a JSON query record against the index (optionally grouping hits by cluster) and return a
+/// newly allocated JSON C string.
+///
+/// # Safety
+/// - `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
+/// - `query_json` must be NULL or point to a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_match_grouped_json(
     handle: *const RmatchIndexHandle,
@@ -241,8 +305,10 @@ pub unsafe extern "C" fn rmatch_index_match_grouped_json(
         if !min_prob.is_finite() {
             return Err("min_prob must be finite".to_string());
         }
+        // SAFETY: caller guarantees `query_json` is NULL or a valid NUL-terminated C string for this call.
         let raw = unsafe { read_cstr(query_json, "query_json") }?;
         let query = parse_record_json_map(raw).map_err(|e| format!("invalid query_json: {e}"))?;
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let resp = idx.match_record_grouped(
             &query,
@@ -267,6 +333,9 @@ pub unsafe extern "C" fn rmatch_index_match_grouped_json(
 
 /// Pure-integer-register ABI variant of [`rmatch_index_match_grouped_json`] taking IEEE-754 `f64::to_bits()`
 /// in `min_prob_bits` for lossless float passing through integer-only FFI loaders (e.g. Go `syscall.LazyDLL`).
+///
+/// # Safety
+/// Same safety preconditions as [`rmatch_index_match_grouped_json`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_match_grouped_bits_json(
     handle: *const RmatchIndexHandle,
@@ -276,9 +345,14 @@ pub unsafe extern "C" fn rmatch_index_match_grouped_bits_json(
     group_by_cluster: u32,
 ) -> *mut c_char {
     let min_prob = f64::from_bits(min_prob_bits);
+    // SAFETY: caller upholds the identical pointer preconditions of `rmatch_index_match_grouped_json`.
     unsafe { rmatch_index_match_grouped_json(handle, query_json, top_k, min_prob, group_by_cluster) }
 }
 
+/// Match a JSON query record against the index and return a newly allocated JSON C string.
+///
+/// # Safety
+/// Same safety preconditions as [`rmatch_index_match_grouped_json`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_match_json(
     handle: *const RmatchIndexHandle,
@@ -286,11 +360,15 @@ pub unsafe extern "C" fn rmatch_index_match_json(
     top_k: u32,
     min_prob: f64,
 ) -> *mut c_char {
+    // SAFETY: caller upholds the identical pointer preconditions of `rmatch_index_match_grouped_json`.
     unsafe { rmatch_index_match_grouped_json(handle, query_json, top_k, min_prob, 0) }
 }
 
 /// Integer-only ABI variant of [`rmatch_index_match_json`] where `min_prob_ppm` is in `[0..=1_000_000]`
 /// (parts-per-million, e.g. `500_000` == `0.50`). Retained for backwards compatibility.
+///
+/// # Safety
+/// Same safety preconditions as [`rmatch_index_match_json`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_match_ppm_json(
     handle: *const RmatchIndexHandle,
@@ -299,9 +377,15 @@ pub unsafe extern "C" fn rmatch_index_match_ppm_json(
     min_prob_ppm: u32,
 ) -> *mut c_char {
     let min_prob = (f64::from(min_prob_ppm.min(1_000_000))) / 1_000_000.0;
+    // SAFETY: caller upholds the identical pointer preconditions of `rmatch_index_match_grouped_json`.
     unsafe { rmatch_index_match_grouped_json(handle, query_json, top_k, min_prob, 0) }
 }
 
+/// Match a JSON array of query records in parallel and return a newly allocated JSON array string.
+///
+/// # Safety
+/// - `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
+/// - `queries_json` must be NULL or point to a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_match_batch_json(
     handle: *const RmatchIndexHandle,
@@ -318,6 +402,7 @@ pub unsafe extern "C" fn rmatch_index_match_batch_json(
         if !min_prob.is_finite() {
             return Err("min_prob must be finite".to_string());
         }
+        // SAFETY: caller guarantees `queries_json` is NULL or a valid NUL-terminated C string for this call.
         let raw = unsafe { read_cstr(queries_json, "queries_json") }?;
         let vals: Vec<serde_json::Value> =
             serde_json::from_str(raw).map_err(|e| format!("invalid queries_json array: {e}"))?;
@@ -326,6 +411,7 @@ pub unsafe extern "C" fn rmatch_index_match_batch_json(
             let map = json_value_to_record_map(&v).map_err(|e| format!("invalid query[{i}]: {e}"))?;
             queries.push(map);
         }
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let k = top_k.min(10_000) as usize;
         let mp = min_prob.clamp(0.0, 1.0);
@@ -369,6 +455,9 @@ pub unsafe extern "C" fn rmatch_index_match_batch_json(
 }
 
 /// Pure-integer-register ABI variant of [`rmatch_index_match_batch_json`] taking IEEE-754 `f64::to_bits()`.
+///
+/// # Safety
+/// Same safety preconditions as [`rmatch_index_match_batch_json`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_match_batch_bits_json(
     handle: *const RmatchIndexHandle,
@@ -378,9 +467,14 @@ pub unsafe extern "C" fn rmatch_index_match_batch_bits_json(
     group_by_cluster: u32,
 ) -> *mut c_char {
     let min_prob = f64::from_bits(min_prob_bits);
+    // SAFETY: caller upholds the identical pointer preconditions of `rmatch_index_match_batch_json`.
     unsafe { rmatch_index_match_batch_json(handle, queries_json, top_k, min_prob, group_by_cluster) }
 }
 
+/// Return the largest resolved clusters as a newly allocated JSON array string.
+///
+/// # Safety
+/// `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_top_clusters_json(
     handle: *const RmatchIndexHandle,
@@ -392,6 +486,7 @@ pub unsafe extern "C" fn rmatch_index_top_clusters_json(
         if handle.is_null() {
             return Err("null index handle".to_string());
         }
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let clusters = idx.top_clusters((limit.min(10_000)) as usize, (min_size.max(1)) as usize);
         serde_json::to_string(&clusters).map_err(|e| e.to_string())
@@ -409,6 +504,11 @@ pub unsafe extern "C" fn rmatch_index_top_clusters_json(
     }
 }
 
+/// Explain two inline JSON records using the index's model and TF table.
+///
+/// # Safety
+/// - `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
+/// - `left_json` and `right_json` must be NULL or point to valid NUL-terminated UTF-8 C strings for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_explain_records_json(
     handle: *const RmatchIndexHandle,
@@ -420,10 +520,13 @@ pub unsafe extern "C" fn rmatch_index_explain_records_json(
         if handle.is_null() {
             return Err("null index handle".to_string());
         }
+        // SAFETY: caller guarantees `left_json` is NULL or a valid NUL-terminated C string for this call.
         let ra = unsafe { read_cstr(left_json, "record_a_json") }?;
+        // SAFETY: caller guarantees `right_json` is NULL or a valid NUL-terminated C string for this call.
         let rb = unsafe { read_cstr(right_json, "record_b_json") }?;
         let ma = parse_record_json_map(ra).map_err(|e| format!("invalid record_a_json: {e}"))?;
         let mb = parse_record_json_map(rb).map_err(|e| format!("invalid record_b_json: {e}"))?;
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let tf_refs = idx.tf_col_refs();
         let expl = explain_record_maps_tf(&idx.model, &tf_refs, "record_a", &ma, "record_b", &mb);
@@ -442,6 +545,11 @@ pub unsafe extern "C" fn rmatch_index_explain_records_json(
     }
 }
 
+/// Explain the pairwise Fellegi-Sunter Waterfall score between two indexed records as JSON.
+///
+/// # Safety
+/// - `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
+/// - `left_key` and `right_key` must be NULL or point to valid NUL-terminated UTF-8 C strings for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_explain_ids_json(
     handle: *const RmatchIndexHandle,
@@ -453,8 +561,11 @@ pub unsafe extern "C" fn rmatch_index_explain_ids_json(
         if handle.is_null() {
             return Err("null index handle".to_string());
         }
+        // SAFETY: caller guarantees `left_key` is NULL or a valid NUL-terminated C string for this call.
         let l = unsafe { read_cstr(left_key, "left_key") }?;
+        // SAFETY: caller guarantees `right_key` is NULL or a valid NUL-terminated C string for this call.
         let r = unsafe { read_cstr(right_key, "right_key") }?;
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let lid = idx.resolve_key(l).ok_or_else(|| format!("left_key '{l}' not found"))?;
         let rid = idx.resolve_key(r).ok_or_else(|| format!("right_key '{r}' not found"))?;
@@ -474,6 +585,11 @@ pub unsafe extern "C" fn rmatch_index_explain_ids_json(
     }
 }
 
+/// Fetch one indexed entity record and its cluster membership as JSON.
+///
+/// # Safety
+/// - `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
+/// - `key_or_id` must be NULL or point to a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_get_entity_json(
     handle: *const RmatchIndexHandle,
@@ -484,7 +600,9 @@ pub unsafe extern "C" fn rmatch_index_get_entity_json(
         if handle.is_null() {
             return Err("null index handle".to_string());
         }
+        // SAFETY: caller guarantees `key_or_id` is NULL or a valid NUL-terminated C string for this call.
         let k = unsafe { read_cstr(key_or_id, "key_or_id") }?;
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let rid = idx.resolve_key(k).ok_or_else(|| format!("entity '{k}' not found"))?;
         let view = idx.get_entity(rid).ok_or("entity out of range")?;
@@ -503,6 +621,10 @@ pub unsafe extern "C" fn rmatch_index_get_entity_json(
     }
 }
 
+/// Fetch a resolved entity cluster and all its member records as JSON.
+///
+/// # Safety
+/// `handle` must be NULL or point to a valid, live [`RmatchIndexHandle`] for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_get_cluster_json(
     handle: *const RmatchIndexHandle,
@@ -513,6 +635,7 @@ pub unsafe extern "C" fn rmatch_index_get_cluster_json(
         if handle.is_null() {
             return Err("null index handle".to_string());
         }
+        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
         let idx = unsafe { &(*handle).index };
         let view = idx.get_cluster(ClusterId(cluster_id)).ok_or_else(|| format!("cluster {cluster_id} not found"))?;
         serde_json::to_string(&view).map_err(|e| e.to_string())
@@ -530,11 +653,17 @@ pub unsafe extern "C" fn rmatch_index_get_cluster_json(
     }
 }
 
+/// Normalize UTF-8 text using a named `rmatch` normalizer mode.
+///
+/// # Safety
+/// `mode` and `input` must each be NULL or point to valid NUL-terminated UTF-8 C strings for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_normalize_text(mode: *const c_char, input: *const c_char) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        // SAFETY: caller guarantees `mode` is NULL or a valid NUL-terminated C string for this call.
         let mode_str = unsafe { read_cstr(mode, "mode") }?;
+        // SAFETY: caller guarantees `input` is NULL or a valid NUL-terminated C string for this call.
         let inp = unsafe { read_cstr(input, "input") }?;
         let m = match mode_str.trim().to_ascii_lowercase().as_str() {
             "none" => NormalizeMode::None,
@@ -567,10 +696,15 @@ pub unsafe extern "C" fn rmatch_normalize_text(mode: *const c_char, input: *cons
     }
 }
 
+/// Validate a Kazakhstan 12-digit IIN/BIN and return parsed metadata as JSON.
+///
+/// # Safety
+/// `input` must be NULL or point to a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_validate_iin_bin(input: *const c_char) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        // SAFETY: caller guarantees `input` is NULL or a valid NUL-terminated C string for this call.
         let inp = unsafe { read_cstr(input, "input") }?;
         let obj = match validate_iin_bin(inp) {
             Some(info) => serde_json::json!({ "valid": true, "info": info }),
@@ -606,92 +740,176 @@ mod tests {
         let idx = RmatchIndex::build("ffi_test", &table, &model, &res.clusters, res.blocking_stats);
         let bytes = idx.to_bytes().unwrap();
 
-        unsafe {
-            let h = rmatch_index_open_bytes(bytes.as_ptr(), bytes.len(), 1);
-            assert!(!h.is_null());
-            assert_eq!(rmatch_index_record_count(h), 20);
-            assert!(rmatch_index_cluster_count(h) <= 20);
+        // SAFETY: `bytes` is a live slice for the duration of `rmatch_index_open_bytes`.
+        let h = unsafe { rmatch_index_open_bytes(bytes.as_ptr(), bytes.len(), 1) };
+        assert!(!h.is_null());
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        assert_eq!(unsafe { rmatch_index_record_count(h) }, 20);
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        assert!(unsafe { rmatch_index_cluster_count(h) } <= 20);
 
-            let q = serde_json::to_string(&table.row_map(rmatch_core::storage::RecordId(0))).unwrap();
-            let cq = CString::new(q.as_str()).unwrap();
-            let out = rmatch_index_match_json(h, cq.as_ptr(), 5, 0.5);
-            assert!(!out.is_null());
-            let out_str = CStr::from_ptr(out).to_str().unwrap();
-            assert!(out_str.contains("\"hits\""));
-            rmatch_free_string(out);
+        let q = serde_json::to_string(&table.row_map(rmatch_core::storage::RecordId(0))).unwrap();
+        let cq = CString::new(q.as_str()).unwrap();
+        // SAFETY: `h` is live and `cq` is a valid NUL-terminated UTF-8 CString.
+        let out = unsafe { rmatch_index_match_json(h, cq.as_ptr(), 5, 0.5) };
+        assert!(!out.is_null());
+        // SAFETY: `out` is non-null and returned by `rmatch_index_match_json`.
+        let out_str = unsafe { CStr::from_ptr(out) }.to_str().unwrap();
+        assert!(out_str.contains("\"hits\""));
+        // SAFETY: `out` was allocated by `rmatch_index_match_json` and is freed once.
+        unsafe { rmatch_free_string(out) };
 
-            rmatch_index_warm_hybrid(h);
-            rmatch_index_warm(h);
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        unsafe { rmatch_index_warm_hybrid(h) };
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        unsafe { rmatch_index_warm(h) };
 
-            let out_ppm = rmatch_index_match_ppm_json(h, cq.as_ptr(), 5, 1_000_000);
-            assert!(!out_ppm.is_null());
-            let out_ppm_str = CStr::from_ptr(out_ppm).to_str().unwrap();
-            assert!(out_ppm_str.contains("\"hits\":[]"), "ppm=1_000_000 should filter out prob < 1.0: {out_ppm_str}");
-            rmatch_free_string(out_ppm);
+        // SAFETY: `h` is live and `cq` is a valid NUL-terminated UTF-8 CString.
+        let out_ppm = unsafe { rmatch_index_match_ppm_json(h, cq.as_ptr(), 5, 1_000_000) };
+        assert!(!out_ppm.is_null());
+        // SAFETY: `out_ppm` is non-null and returned by `rmatch_index_match_ppm_json`.
+        let out_ppm_str = unsafe { CStr::from_ptr(out_ppm) }.to_str().unwrap();
+        assert!(out_ppm_str.contains("\"hits\":[]"), "ppm=1_000_000 should filter out prob < 1.0: {out_ppm_str}");
+        // SAFETY: `out_ppm` was allocated by `rmatch_index_match_ppm_json` and is freed once.
+        unsafe { rmatch_free_string(out_ppm) };
 
-            // top_k == 0 returns 0 hits
-            let out_zero = rmatch_index_match_grouped_bits_json(h, cq.as_ptr(), 0, 0.0_f64.to_bits(), 1);
-            assert!(!out_zero.is_null());
-            assert!(CStr::from_ptr(out_zero).to_str().unwrap().contains("\"hits\":[]"));
-            rmatch_free_string(out_zero);
+        // top_k == 0 returns 0 hits
+        // SAFETY: `h` is live and `cq` is a valid NUL-terminated UTF-8 CString.
+        let out_zero = unsafe { rmatch_index_match_grouped_bits_json(h, cq.as_ptr(), 0, 0.0_f64.to_bits(), 1) };
+        assert!(!out_zero.is_null());
+        // SAFETY: `out_zero` is non-null and returned by `rmatch_index_match_grouped_bits_json`.
+        assert!(unsafe { CStr::from_ptr(out_zero) }.to_str().unwrap().contains("\"hits\":[]"));
+        // SAFETY: `out_zero` was allocated by `rmatch_index_match_grouped_bits_json` and is freed once.
+        unsafe { rmatch_free_string(out_zero) };
 
-            // Exact IEEE-754 bits variant + grouped matching + batch + top_clusters + explain_records
-            let out_grp = rmatch_index_match_grouped_bits_json(h, cq.as_ptr(), 5, 0.5_f64.to_bits(), 1);
-            assert!(!out_grp.is_null());
-            assert!(CStr::from_ptr(out_grp).to_str().unwrap().contains("\"hits\""));
-            rmatch_free_string(out_grp);
+        // Exact IEEE-754 bits variant + grouped matching + batch + top_clusters + explain_records
+        // SAFETY: `h` is live and `cq` is a valid NUL-terminated UTF-8 CString.
+        let out_grp = unsafe { rmatch_index_match_grouped_bits_json(h, cq.as_ptr(), 5, 0.5_f64.to_bits(), 1) };
+        assert!(!out_grp.is_null());
+        // SAFETY: `out_grp` is non-null and returned by `rmatch_index_match_grouped_bits_json`.
+        assert!(unsafe { CStr::from_ptr(out_grp) }.to_str().unwrap().contains("\"hits\""));
+        // SAFETY: `out_grp` was allocated by `rmatch_index_match_grouped_bits_json` and is freed once.
+        unsafe { rmatch_free_string(out_grp) };
 
-            let q_batch = CString::new(format!("[{q},{q}]")).unwrap();
-            let out_batch = rmatch_index_match_batch_bits_json(h, q_batch.as_ptr(), 5, 0.5_f64.to_bits(), 1);
-            assert!(!out_batch.is_null());
-            let batch_vals: Vec<serde_json::Value> =
-                serde_json::from_str(CStr::from_ptr(out_batch).to_str().unwrap()).unwrap();
-            assert_eq!(batch_vals.len(), 2);
-            rmatch_free_string(out_batch);
+        let q_batch = CString::new(format!("[{q},{q}]")).unwrap();
+        // SAFETY: `h` is live and `q_batch` is a valid NUL-terminated UTF-8 CString.
+        let out_batch = unsafe { rmatch_index_match_batch_bits_json(h, q_batch.as_ptr(), 5, 0.5_f64.to_bits(), 1) };
+        assert!(!out_batch.is_null());
+        // SAFETY: `out_batch` is non-null and returned by `rmatch_index_match_batch_bits_json`.
+        let batch_vals: Vec<serde_json::Value> =
+            serde_json::from_str(unsafe { CStr::from_ptr(out_batch) }.to_str().unwrap()).unwrap();
+        assert_eq!(batch_vals.len(), 2);
+        // SAFETY: `out_batch` was allocated by `rmatch_index_match_batch_bits_json` and is freed once.
+        unsafe { rmatch_free_string(out_batch) };
 
-            let out_top = rmatch_index_top_clusters_json(h, 5, 1);
-            assert!(!out_top.is_null());
-            let top_vals: Vec<serde_json::Value> =
-                serde_json::from_str(CStr::from_ptr(out_top).to_str().unwrap()).unwrap();
-            assert!(!top_vals.is_empty());
-            rmatch_free_string(out_top);
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        let out_top = unsafe { rmatch_index_top_clusters_json(h, 5, 1) };
+        assert!(!out_top.is_null());
+        // SAFETY: `out_top` is non-null and returned by `rmatch_index_top_clusters_json`.
+        let top_vals: Vec<serde_json::Value> =
+            serde_json::from_str(unsafe { CStr::from_ptr(out_top) }.to_str().unwrap()).unwrap();
+        assert_ne!(top_vals.len(), 0);
+        // SAFETY: `out_top` was allocated by `rmatch_index_top_clusters_json` and is freed once.
+        unsafe { rmatch_free_string(out_top) };
 
-            let out_expl = rmatch_index_explain_records_json(h, cq.as_ptr(), cq.as_ptr());
-            assert!(!out_expl.is_null());
-            assert!(CStr::from_ptr(out_expl).to_str().unwrap().contains("\"decision\":\"match\""));
-            rmatch_free_string(out_expl);
+        // SAFETY: `h` is live and `cq` is a valid NUL-terminated UTF-8 CString.
+        let out_expl = unsafe { rmatch_index_explain_records_json(h, cq.as_ptr(), cq.as_ptr()) };
+        assert!(!out_expl.is_null());
+        // SAFETY: `out_expl` is non-null and returned by `rmatch_index_explain_records_json`.
+        assert!(unsafe { CStr::from_ptr(out_expl) }.to_str().unwrap().contains("\"decision\":\"match\""));
+        // SAFETY: `out_expl` was allocated by `rmatch_index_explain_records_json` and is freed once.
+        unsafe { rmatch_free_string(out_expl) };
 
-            let mode = CString::new("opf_strip").unwrap();
-            let inp = CString::new("ТОО \"Астана-Строй\"").unwrap();
-            let norm = rmatch_normalize_text(mode.as_ptr(), inp.as_ptr());
-            assert_eq!(CStr::from_ptr(norm).to_str().unwrap(), "astana stroi");
-            rmatch_free_string(norm);
+        let mode = CString::new("opf_strip").unwrap();
+        let inp = CString::new("ТОО \"Астана-Строй\"").unwrap();
+        // SAFETY: `mode` and `inp` are valid NUL-terminated UTF-8 CStrings.
+        let norm = unsafe { rmatch_normalize_text(mode.as_ptr(), inp.as_ptr()) };
+        // SAFETY: `norm` is non-null and returned by `rmatch_normalize_text`.
+        assert_eq!(unsafe { CStr::from_ptr(norm) }.to_str().unwrap(), "astana stroi");
+        // SAFETY: `norm` was allocated by `rmatch_normalize_text` and is freed once.
+        unsafe { rmatch_free_string(norm) };
 
-            rmatch_index_close(h);
-        }
+        // Exercise remaining C-ABI exports (stats, entity, cluster, explain, validate_iin_bin)
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        let stats = unsafe { rmatch_index_stats_json(h) };
+        assert!(!stats.is_null());
+        // SAFETY: `stats` is non-null and returned by `rmatch_index_stats_json`.
+        assert!(unsafe { CStr::from_ptr(stats) }.to_str().unwrap().contains("\"provenance\""));
+        // SAFETY: `stats` was allocated by `rmatch_index_stats_json` and is freed once.
+        unsafe { rmatch_free_string(stats) };
+
+        let k0 = CString::new("0").unwrap();
+        let k1 = CString::new("1").unwrap();
+        // SAFETY: `h` is live and `k0` is a valid NUL-terminated UTF-8 CString.
+        let ent = unsafe { rmatch_index_get_entity_json(h, k0.as_ptr()) };
+        assert!(!ent.is_null());
+        // SAFETY: `ent` is non-null and returned by `rmatch_index_get_entity_json`.
+        assert!(unsafe { CStr::from_ptr(ent) }.to_str().unwrap().contains("\"record_id\":0"));
+        // SAFETY: `ent` was allocated by `rmatch_index_get_entity_json` and is freed once.
+        unsafe { rmatch_free_string(ent) };
+
+        // SAFETY: `h` is a live handle returned by `rmatch_index_open_bytes`.
+        let cl = unsafe { rmatch_index_get_cluster_json(h, 0) };
+        assert!(!cl.is_null());
+        // SAFETY: `cl` is non-null and returned by `rmatch_index_get_cluster_json`.
+        assert!(unsafe { CStr::from_ptr(cl) }.to_str().unwrap().contains("\"cluster_id\":0"));
+        // SAFETY: `cl` was allocated by `rmatch_index_get_cluster_json` and is freed once.
+        unsafe { rmatch_free_string(cl) };
+
+        // SAFETY: `h` is live and `k0`/`k1` are valid NUL-terminated UTF-8 CStrings.
+        let expl = unsafe { rmatch_index_explain_ids_json(h, k0.as_ptr(), k1.as_ptr()) };
+        assert!(!expl.is_null());
+        // SAFETY: `expl` is non-null and returned by `rmatch_index_explain_ids_json`.
+        assert!(unsafe { CStr::from_ptr(expl) }.to_str().unwrap().contains("\"match_weight\""));
+        // SAFETY: `expl` was allocated by `rmatch_index_explain_ids_json` and is freed once.
+        unsafe { rmatch_free_string(expl) };
+
+        let bad_iin = CString::new("000000000000").unwrap();
+        // SAFETY: `bad_iin` is a valid NUL-terminated UTF-8 CString.
+        let iin_out = unsafe { rmatch_validate_iin_bin(bad_iin.as_ptr()) };
+        assert!(!iin_out.is_null());
+        // SAFETY: `iin_out` is non-null and returned by `rmatch_validate_iin_bin`.
+        assert!(unsafe { CStr::from_ptr(iin_out) }.to_str().unwrap().contains("\"valid\":false"));
+        // SAFETY: `iin_out` was allocated by `rmatch_validate_iin_bin` and is freed once.
+        unsafe { rmatch_free_string(iin_out) };
+
+        // SAFETY: `h` is live, has no active readers, and is closed once.
+        unsafe { rmatch_index_close(h) };
     }
 
     #[test]
     fn ffi_open_bytes_rejects_null_empty_and_oversized_len_safely() {
-        unsafe {
-            // (null, 0) must not dereference null and must return null + error message
-            let h0 = rmatch_index_open_bytes(ptr::null(), 0, 1);
-            assert!(h0.is_null());
-            let err0 = CStr::from_ptr(rmatch_last_error()).to_str().unwrap();
-            assert!(err0.contains("empty"), "unexpected error: {err0}");
+        // SAFETY: NULL handle is explicitly permitted for count accessors.
+        assert_eq!(unsafe { rmatch_index_record_count(ptr::null()) }, 0);
+        // SAFETY: NULL handle is explicitly permitted for count accessors.
+        assert_eq!(unsafe { rmatch_index_cluster_count(ptr::null()) }, 0);
 
-            // (null, 1) must fail cleanly without UB
-            let h1 = rmatch_index_open_bytes(ptr::null(), 1, 1);
-            assert!(h1.is_null());
-            let err1 = CStr::from_ptr(rmatch_last_error()).to_str().unwrap();
-            assert!(err1.contains("null"), "unexpected error: {err1}");
+        // SAFETY: NULL with len=0 is explicitly permitted by `rmatch_index_open_bytes`.
+        let h0 = unsafe { rmatch_index_open_bytes(ptr::null(), 0, 1) };
+        assert!(h0.is_null());
+        // SAFETY: `rmatch_last_error()` returns a valid thread-local NUL-terminated C string after an error.
+        let err0 = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
+        assert!(err0.contains("empty"), "unexpected error: {err0}");
 
-            // (non-null, isize::MAX + 1) must fail cleanly without calling slice::from_raw_parts
-            let byte = 0u8;
-            let h2 = rmatch_index_open_bytes(&raw const byte, (isize::MAX as usize) + 1, 1);
-            assert!(h2.is_null());
-            let err2 = CStr::from_ptr(rmatch_last_error()).to_str().unwrap();
-            assert!(err2.contains("isize::MAX"), "unexpected error: {err2}");
-        }
+        // SAFETY: `rmatch_index_open_bytes` checks for NULL before forming a slice.
+        let h1 = unsafe { rmatch_index_open_bytes(ptr::null(), 1, 1) };
+        assert!(h1.is_null());
+        // SAFETY: `rmatch_last_error()` returns a valid thread-local NUL-terminated C string after an error.
+        let err1 = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
+        assert!(err1.contains("null"), "unexpected error: {err1}");
+
+        let byte = 0u8;
+        // SAFETY: `rmatch_index_open_bytes` rejects `len > isize::MAX` before forming a slice.
+        let h2 = unsafe { rmatch_index_open_bytes(&raw const byte, (isize::MAX as usize) + 1, 1) };
+        assert!(h2.is_null());
+        // SAFETY: `rmatch_last_error()` returns a valid thread-local NUL-terminated C string after an error.
+        let err2 = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
+        assert!(err2.contains("isize::MAX"), "unexpected error: {err2}");
+
+        // NULL handle/string free/close must be safe no-ops
+        // SAFETY: NULL is explicitly permitted for `rmatch_free_string` and `rmatch_index_close`.
+        unsafe { rmatch_free_string(ptr::null_mut()) };
+        // SAFETY: NULL is explicitly permitted for `rmatch_index_close`.
+        unsafe { rmatch_index_close(ptr::null_mut()) };
     }
 }

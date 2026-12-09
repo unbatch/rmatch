@@ -1,14 +1,18 @@
 //! `rmatchd`: production read-only real-time HTTP/1.1 entity matching daemon, Explorer UI,
-//! Prometheus metrics, OpenAPI 3.1, Bearer auth, atomic hot-reload, and MCP 2025-03-26 endpoint.
+//! Prometheus metrics, `OpenAPI` 3.1, Bearer auth, atomic hot-reload, and MCP 2025-03-26 endpoint.
 
 use std::env;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rmatch_core::index::{RmatchIndex, VerifyMode};
-use rmatch_service::{ServiceConfig, ServiceOptions, WarmMode, build_router_with_options, validate_origin_entry};
+use rmatch_service::{
+    ServiceConfig, ServiceOptions, WarmMode, check_bind_auth_policy, try_build_router_with_options,
+    validate_origin_entry,
+};
 use tokio::net::TcpListener;
 
 const USAGE: &str = "\
@@ -25,6 +29,7 @@ OPTIONS:
   --bind <ADDR>            Bind address (default: 127.0.0.1:8090 or RMATCH_BIND)
   --api-key <TOKEN>        Require constant-time Bearer token on /v1/*, /mcp, /metrics (or RMATCH_API_KEY)
   --admin-api-key <TOKEN>  Dedicated Bearer token required for /admin/* endpoints (or RMATCH_ADMIN_API_KEY)
+  --allow-unauthenticated  Allow binding a non-loopback address without --api-key (trusted private networks only)
   --public-metrics         Allow unauthenticated GET /metrics even when --api-key is set
   --allowed-origin <URL>   Allowlisted browser Origin (repeatable, e.g. https://ui.example.com)
   --verify                 Full CRC32C section verification on open & hot-reload
@@ -92,6 +97,10 @@ fn normalize_cli_args(raw: Vec<String>) -> Vec<String> {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::too_many_lines,
+    reason = "daemon entrypoint parses CLI, env, and TOML config before starting HTTP server"
+)]
 async fn main() -> ExitCode {
     let args = normalize_cli_args(env::args().skip(1).collect());
     if args.is_empty() {
@@ -130,7 +139,13 @@ async fn main() -> ExitCode {
                     }
                     i += 2;
                 }
-                "--public-metrics" | "--verify" | "--trusted-open" | "--warm" | "--warm-hybrid" | "--no-warm" => {
+                "--allow-unauthenticated"
+                | "--public-metrics"
+                | "--verify"
+                | "--trusted-open"
+                | "--warm"
+                | "--warm-hybrid"
+                | "--no-warm" => {
                     i += 1;
                 }
                 other => {
@@ -153,13 +168,18 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if let Ok(tbl) = raw.parse::<toml::Table>() {
-            config_set_bind = tbl.contains_key("bind");
-        }
-        match toml::from_str::<ServiceConfig>(&raw) {
+        let tbl: toml::Table = match raw.parse() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error parsing {}: {e}", cp.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        config_set_bind = tbl.contains_key("bind");
+        match toml::Value::Table(tbl).try_into::<ServiceConfig>() {
             Ok(file_cfg) => cfg = file_cfg,
             Err(e) => {
-                eprintln!("error: invalid {}: {e}", cp.display());
+                eprintln!("error parsing {}: {e}", cp.display());
                 return ExitCode::FAILURE;
             }
         }
@@ -230,6 +250,10 @@ async fn main() -> ExitCode {
                 cfg.allowed_origins.push(args[i + 1].clone());
                 i += 2;
             }
+            "--allow-unauthenticated" => {
+                cfg.allow_unauthenticated = true;
+                i += 1;
+            }
             "--public-metrics" => {
                 cfg.public_metrics = true;
                 i += 1;
@@ -288,17 +312,16 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let verify = if let Some(v) = verify_override {
-        v
-    } else {
-        match cfg.parsed_verify_mode() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
+    let verify = verify_override.unwrap_or(cfg.verify_mode);
+
+    let has_api = cfg.api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+    let has_admin = cfg.admin_api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+    if let Ok(parsed_addr) = cfg.bind.parse::<SocketAddr>()
+        && let Err(msg) = check_bind_auth_policy(parsed_addr, has_api, cfg.allow_unauthenticated)
+    {
+        eprintln!("error: {msg}");
+        return ExitCode::FAILURE;
+    }
 
     let Some(path) = cfg.index.clone() else {
         eprintln!("error: missing required --index <INDEX.rmatch> (or index in --config)");
@@ -325,9 +348,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Ok(local_addr) = listener.local_addr()
+        && let Err(msg) = check_bind_auth_policy(local_addr, has_api, cfg.allow_unauthenticated)
+    {
+        eprintln!("error: {msg}");
+        return ExitCode::FAILURE;
+    }
 
-    let has_api = cfg.api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
-    let has_admin = cfg.admin_api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
     let auth_label = match (has_api, has_admin) {
         (true, true) => "bearer+admin",
         (true, false) => "bearer-auth",
@@ -347,7 +374,7 @@ async fn main() -> ExitCode {
     println!("  Metrics:      GET  http://{}/metrics", cfg.bind);
     println!("  MCP endpoint: POST http://{}/mcp (2025-03-26)", cfg.bind);
 
-    let app = build_router_with_options(
+    let app = match try_build_router_with_options(
         idx,
         ServiceOptions {
             index_path: Some(path),
@@ -361,7 +388,13 @@ async fn main() -> ExitCode {
             max_concurrency: cfg.max_concurrency,
             max_batch_size: cfg.max_batch_size,
         },
-    );
+    ) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("error initializing service worker pool: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await {
         eprintln!("server error: {e}");
         return ExitCode::FAILURE;

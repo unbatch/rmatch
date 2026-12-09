@@ -60,7 +60,7 @@ pub enum BlockingRule {
         #[serde(default)]
         stop_tokens: Vec<String>,
     },
-    /// MinHash LSH banding over character/token k-shingles for long text/product/company names.
+    /// `MinHash` LSH banding over character/token k-shingles for long text/product/company names.
     #[serde(rename = "minhash_lsh", alias = "min_hash_lsh")]
     MinHashLsh {
         name: String,
@@ -359,6 +359,7 @@ impl ModelSpec {
 
     /// Global person preset (English/Latin + cross-script safe, no KZ-specific IIN assumptions).
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "declarative preset literal defining full blocking and comparison rules")]
     pub fn default_person_global() -> Self {
         Self {
             name: "person_global_v1".to_string(),
@@ -577,6 +578,7 @@ impl ModelSpec {
 
     /// Corporate / legal entity preset (`name`, `reg_id`, `country`, `city`, `aliases`).
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "declarative preset literal defining full blocking and comparison rules")]
     pub fn default_company() -> Self {
         let stop_tokens = vec![
             "llc".to_string(),
@@ -776,6 +778,7 @@ impl ModelSpec {
 
     /// E-commerce / catalog product matching preset (`title`, `brand`, `sku`, `price`).
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "declarative preset literal defining full blocking and comparison rules")]
     pub fn default_product() -> Self {
         let stop_tokens = vec![
             "the".to_string(),
@@ -980,6 +983,7 @@ impl ModelSpec {
     }
 
     /// Validate mathematical invariants (`lambda`, probabilities, thresholds, non-empty rules).
+    #[expect(clippy::too_many_lines, reason = "validates all model invariants in one sequential checklist")]
     pub fn validate(&self) -> io::Result<()> {
         let bad = |msg: String| io::Error::new(ErrorKind::InvalidData, msg);
         if self.prior_lambda <= 0.0 || self.prior_lambda >= 1.0 || !self.prior_lambda.is_finite() {
@@ -1137,6 +1141,7 @@ impl ModelSpec {
 
     /// Preset model for KZ/RU/Global individuals (`name`, `iin_bin`, `dob`, `phone`, `city`).
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "declarative preset literal defining full blocking and comparison rules")]
     pub fn default_person_kz() -> Self {
         Self {
             name: "kz_person_default".to_string(),
@@ -1383,6 +1388,7 @@ impl ModelSpec {
 
     /// Auto-generate a sensible model from arbitrary CSV column names (used by WASM demo & quickstart).
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "heuristic schema mapper covering person, company, and product columns")]
     pub fn auto_from_columns(columns: &[String]) -> Self {
         let mut blocking = Vec::new();
         let mut comparisons = Vec::new();

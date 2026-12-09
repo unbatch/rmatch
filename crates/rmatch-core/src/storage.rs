@@ -196,6 +196,9 @@ impl RecordTable {
     }
 
     /// Register or look up a source dataset name and return its [`SourceId`].
+    ///
+    /// # Panics
+    /// Panics if more than `u16::MAX` distinct source names are registered.
     pub fn intern_source(&mut self, name: &str) -> SourceId {
         if let Some(pos) = self.source_names.iter().position(|s| s == name) {
             return SourceId(pos as u16);
@@ -398,5 +401,26 @@ impl RecordTable {
     pub fn heap_bytes(&self) -> usize {
         let cols: usize = self.columns.iter().map(StringColumn::heap_bytes).sum();
         cols + self.record_keys.heap_bytes() + self.source_ids.len() * std::mem::size_of::<SourceId>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_column_default_maintains_offset_invariant() {
+        let mut col = StringColumn::default();
+        assert!(col.is_empty());
+        assert_eq!(col.len(), 0);
+        assert_eq!(col.raw_parts(), (&[][..], &[0u64][..]));
+
+        col.push("  alpha  ");
+        col.push_empty();
+        col.push_raw(" beta ");
+        assert_eq!(col.len(), 3);
+        assert_eq!(col.get(0), "alpha");
+        assert_eq!(col.get(1), "");
+        assert_eq!(col.get(2), " beta ");
     }
 }

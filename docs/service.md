@@ -12,10 +12,10 @@
 `rmatchd` supports declarative `rmatchd.toml` files, environment variables, and CLI flags.
 
 **Precedence (lowest → highest)**:
-1. Built-in defaults (`bind = "127.0.0.1:8090"`, `verify_mode = "structural"`, `warm_mode = "hybrid"`, `public_metrics = false`, `max_batch_size = 1000`)
+1. Built-in defaults (`bind = "127.0.0.1:8090"`, `verify_mode = "structural"`, `warm_mode = "hybrid"`, `allow_unauthenticated = false`, `public_metrics = false`, `max_batch_size = 1000`)
 2. Environment variables (`RMATCH_BIND`, `RMATCH_API_KEY`, `RMATCH_ADMIN_API_KEY`, `RMATCH_SNAPSHOT_DIR`)
-3. `--config <rmatchd.toml>` (omitting keys preserves env vars — never silently disables auth)
-4. Explicit CLI flags (`--index`, `--snapshot-dir`, `--bind`, `--api-key`, `--admin-api-key`, `--public-metrics`, `--allowed-origin`, `--verify`, `--trusted-open`, `--warm`, `--warm-hybrid`, `--no-warm`, `--max-concurrency`, `--max-batch-size`)
+3. `--config <rmatchd.toml>` (strictly rejects unknown keys; omitting keys preserves env vars — never silently disables auth)
+4. Explicit CLI flags (`--index`, `--snapshot-dir`, `--bind`, `--api-key`, `--admin-api-key`, `--allow-unauthenticated`, `--public-metrics`, `--allowed-origin`, `--verify`, `--trusted-open`, `--warm`, `--warm-hybrid`, `--no-warm`, `--max-concurrency`, `--max-batch-size`)
 
 ### Example `rmatchd.toml`
 
@@ -27,6 +27,7 @@ verify_mode = "header_only"                # "structural" | "full" | "header_onl
 warm_mode = "hybrid"                       # "hybrid" | "full" | "none"
 api_key = "replace-with-read-token"
 admin_api_key = "replace-with-admin-token" # required for /admin/*
+allow_unauthenticated = false              # refuse non-loopback bind without api_key unless true
 public_metrics = false                     # keep /metrics behind Bearer auth by default
 allowed_origins = ["https://console.example.com"]
 max_concurrency = 16
@@ -61,6 +62,7 @@ RMATCH_ADMIN_API_KEY="prod-admin-token" \
 ## 2. Authentication & Origin Enforcement
 
 - **Read/query Bearer auth (`--api-key` / `RMATCH_API_KEY`)**: protects `/v1/*`, `/mcp`, and `/metrics` (unless `--public-metrics` / `public_metrics = true` is explicitly set), accepting RFC 9110 case-insensitive `Bearer` schemes and verified in constant time (`std::hint::black_box`). The Explorer UI (`/`) includes an optional Bearer token input and `group_by_cluster` toggle.
+- **Non-loopback bind guard**: `rmatchd` refuses to bind non-loopback addresses (such as `0.0.0.0:8090` or `[::]:8090`, including the container default `RMATCH_BIND=0.0.0.0:8090`) unless `--api-key` / `RMATCH_API_KEY` is configured or `--allow-unauthenticated` / `allow_unauthenticated = true` is explicitly set for trusted private networks.
 - **Dedicated admin Bearer auth (`--admin-api-key` / `RMATCH_ADMIN_API_KEY`)**: protects `/admin/*`. Read-only tokens are rejected with `403 Forbidden`; if `api_key` is enabled without `admin_api_key`, `/admin/*` is disabled (`403 Forbidden`).
 - **Minimal public probes**: `/healthz` (`{"status":"ok"}`) and `/readyz` (`{"ready":true}`) remain public without leaking internal dataset names, paths, or counts; Explorer UI (`/`) returns `Content-Security-Policy` (`default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
 - **Strict `Origin` validation**: `Origin` headers are parsed strictly as `(scheme, host, port)` (case-insensitive `http`/`https`, canonicalized IPv6) and must match either an explicit `--allowed-origin` entry or the request's exact `Host` header (blocking `localhost.evil.com`, cross-port tricks, and duplicate `Origin` headers).

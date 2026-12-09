@@ -314,7 +314,10 @@ pub fn write_rgraph01(
 /// Write an `RGRAPH01` binary snapshot directly from a disk-backed [`ExternalRecordStore`] +
 /// [`ExternalResolutionOutput`] without materializing a full `RecordTable` or `Vec<GoldenRecord>`.
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "external RGRAPH01 exporter streams GoldenEntity, SourceRecord, and Attribute nodes"
+)]
 pub fn write_rgraph01_external(
     path: &Path,
     dataset: &str,
@@ -463,7 +466,7 @@ pub fn write_rgraph01_external(
     write_rgraph01_atomic(path, dataset, inputs)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "collects nodes, edges, and attributes for in-memory RGRAPH01 export")]
 fn collect_in_memory_inputs(
     table: &RecordTable,
     model: &ModelSpec,
@@ -675,7 +678,7 @@ fn write_rgraph01_atomic(path: &Path, dataset: &str, inputs: GraphBuildInputs) -
 }
 
 /// 2-pass flat CSR builder + streaming section writer (zero `Vec<Vec<...>>` and zero giant output `Vec<u8>`).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "2-pass CSR builder and streaming RGRAPH01 section serializer")]
 fn write_rgraph01_to_writer<W: Write>(
     w: &mut W,
     dataset: &str,
@@ -996,6 +999,10 @@ fn encode_rgraph_schema(alpha: f64, emit_cannot_link: bool) -> Vec<u8> {
 
 /// Encode an `RGRAPH01` `SectionKind::LabelIndex` (section 35) binary payload matching
 /// `rgraph-core::label_index::LabelIndex::build` (Array / Bitset / Run 16-bit chunks).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Roaring/bitpacked LabelIndex encoder packs dense and sparse container runs per label"
+)]
 fn encode_rgraph_label_index(labels: &[u8]) -> Vec<u8> {
     const INDEX_VERSION: u32 = 1;
     const HEADER_BYTES: usize = 8;
@@ -1191,7 +1198,7 @@ mod tests {
         let (table, _) = generate_synthetic_kz_dataset(20, 7);
         let model = ModelSpec::default_person_kz();
         let res = run_resolution(&table, &model, &RunOptions { build_golden: false, ..RunOptions::default() }).unwrap();
-        assert!(res.golden_records.is_empty());
+        assert_eq!(res.golden_records.len(), 0);
         let (bytes, stats) =
             build_rgraph01_bytes("no_golden", &table, &model, &res.clusters, &[], &res.scored_pairs).unwrap();
         assert_eq!(&bytes[0..8], b"RGRAPH01");

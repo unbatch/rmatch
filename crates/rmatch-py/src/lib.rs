@@ -1,8 +1,7 @@
-//! PyO3 (`abi3-py39`) native extension module (`rmatch._rmatch`) with zero-copy Arrow C Data
-//! Interface (`__arrow_c_stream__`) interop for PyArrow, Polars, and DuckDB.
+//! `PyO3` (`abi3-py39`) native extension module (`rmatch._rmatch`) with zero-copy Arrow C Data
+//! Interface (`__arrow_c_stream__`) interop for `PyArrow`, Polars, and `DuckDB`.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,24 +52,24 @@ fn parse_verify(mode: &str) -> PyResult<VerifyMode> {
     }
 }
 
-/// Consume an Arrow C Data Interface `arrow_array_stream` PyCapsule directly into a `RecordTable`
-/// (zero Python row loops; supports PyArrow Table/RecordBatchReader, Polars DataFrame, DuckDB Relation).
+/// Consume an Arrow C Data Interface `arrow_array_stream` `PyCapsule` directly into a `RecordTable`
+/// (zero Python row loops; supports `PyArrow` `Table`/`RecordBatchReader`, Polars `DataFrame`, `DuckDB` Relation).
 fn ingest_arrow_capsule(
     capsule: &Bound<'_, PyCapsule>,
     source_name: &str,
     id_column: Option<&str>,
 ) -> PyResult<RecordTable> {
-    let expected = CString::new("arrow_array_stream").unwrap();
     let ptr = capsule
-        .pointer_checked(Some(expected.as_c_str()))
+        .pointer_checked(Some(c"arrow_array_stream"))
         .map_err(|e| PyValueError::new_err(format!("invalid Arrow stream PyCapsule: {e}")))?;
-    // SAFETY: PyCapsule owns a valid `FFI_ArrowArrayStream` exported via `__arrow_c_stream__`.
-    // We swap it out into a Rust-owned `FFI_ArrowArrayStream` (setting capsule's release=None) so
-    // the capsule destructor becomes a no-op and Rust owns stream teardown cleanly.
-    let stream = unsafe {
-        let raw_ptr = ptr.as_ptr().cast::<FFI_ArrowArrayStream>();
-        std::ptr::replace(raw_ptr, FFI_ArrowArrayStream::empty())
-    };
+    let raw_ptr = ptr.as_ptr().cast::<FFI_ArrowArrayStream>();
+    if !raw_ptr.is_aligned() {
+        return Err(PyValueError::new_err("unaligned Arrow stream PyCapsule pointer"));
+    }
+    // SAFETY: `PyCapsule` owns a valid, non-null, properly aligned `FFI_ArrowArrayStream` exported via
+    // `__arrow_c_stream__`. We swap it out into a Rust-owned `FFI_ArrowArrayStream` (setting capsule's
+    // release=None) so the capsule destructor becomes a no-op and Rust owns stream teardown cleanly.
+    let stream = unsafe { std::ptr::replace(raw_ptr, FFI_ArrowArrayStream::empty()) };
     let reader = RecordBatchStreamReader::try_new(stream)
         .map_err(|e| PyValueError::new_err(format!("RecordBatchStreamReader error: {e}")))?;
 
@@ -84,7 +83,7 @@ fn ingest_arrow_capsule(
     Ok(table)
 }
 
-/// Export a Rust `RecordBatch` as a zero-copy Arrow C Data Interface `arrow_array_stream` PyCapsule.
+/// Export a Rust `RecordBatch` as a zero-copy Arrow C Data Interface `arrow_array_stream` `PyCapsule`.
 fn batch_to_arrow_capsule(py: Python<'_>, batch: RecordBatch) -> PyResult<Bound<'_, PyCapsule>> {
     let schema = batch.schema();
     let reader = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
@@ -96,12 +95,16 @@ fn clusters_to_record_batch(
     table: &RecordTable,
     clusters: &rmatch_core::cluster::ClusterResult,
 ) -> Result<RecordBatch, String> {
-    let n = table.len();
-    let rec_ids: Vec<u32> = (0..n as u32).collect();
-    let rec_keys: Vec<&str> = (0..n).map(|r| table.record_key(RecordId(r as u32))).collect();
-    let sources: Vec<&str> = (0..n).map(|r| table.source_name(table.source_id(RecordId(r as u32)))).collect();
+    let n = u32::try_from(table.len()).map_err(|_| "record count exceeds u32::MAX".to_string())?;
+    let rec_ids: Vec<u32> = (0..n).collect();
+    let rec_keys: Vec<&str> = (0..n).map(|r| table.record_key(RecordId(r))).collect();
+    let sources: Vec<&str> = (0..n).map(|r| table.source_name(table.source_id(RecordId(r)))).collect();
     let cids: Vec<u32> = clusters.record_to_cluster.iter().map(|c| c.0).collect();
-    let csizes: Vec<u32> = clusters.record_to_cluster.iter().map(|&c| clusters.members_of(c).len() as u32).collect();
+    let csizes: Vec<u32> = clusters
+        .record_to_cluster
+        .iter()
+        .map(|&c| u32::try_from(clusters.members_of(c).len()).map_err(|_| "cluster size exceeds u32::MAX".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
     let confs: Vec<f32> =
         clusters.record_to_cluster.iter().map(|&c| clusters.cluster_confidence[c.as_usize()]).collect();
 
@@ -182,7 +185,10 @@ fn golden_to_record_batch(columns: &[String], golden: &[GoldenRecord]) -> Result
     }
 
     let cids: Vec<u32> = golden.iter().map(|g| g.cluster_id).collect();
-    let counts: Vec<u32> = golden.iter().map(|g| g.member_count as u32).collect();
+    let counts: Vec<u32> = golden
+        .iter()
+        .map(|g| u32::try_from(g.member_count).map_err(|_| "member count exceeds u32::MAX".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
     let confs: Vec<f32> = golden.iter().map(|g| g.confidence).collect();
 
     let mut arrays: Vec<ArrayRef> = vec![
@@ -363,7 +369,7 @@ impl NativeIndex {
         .map_err(PyValueError::new_err)
     }
 
-    #[allow(clippy::similar_names)]
+    #[expect(clippy::similar_names, reason = "record_a_json/record_b_json are public PyO3 keyword parameter names")]
     fn explain_records_json(&self, py: Python<'_>, record_a_json: &str, record_b_json: &str) -> PyResult<String> {
         let left = parse_record_json_map(record_a_json)
             .map_err(|e| PyValueError::new_err(format!("invalid record_a JSON: {e}")))?;
@@ -396,8 +402,9 @@ impl NativeIndex {
     }
 }
 
-/// Deduplicate an Arrow C Stream PyCapsule and return `(clusters_capsule, pairs_capsule, golden_capsule, summary_json)`.
+/// Deduplicate an Arrow C Stream `PyCapsule` and return `(clusters_capsule, pairs_capsule, golden_capsule, summary_json)`.
 #[pyfunction]
+#[expect(clippy::too_many_arguments, reason = "PyO3 keyword arguments mirror the public Python dedupe() API")]
 #[pyo3(signature = (stream_capsule, model_toml = None, run_em = false, memory_budget_mb = 512, emit_rgraph_path = None, out_index_path = None, dataset = None, force_external_spill = false, build_golden = true))]
 fn dedupe_arrow_stream<'py>(
     py: Python<'py>,
@@ -502,9 +509,10 @@ fn dedupe_arrow_stream<'py>(
 
 /// Link two Arrow-exporting Python objects (`left` and `right`) strictly across sources.
 ///
-/// Calls `__arrow_c_stream__()` lazily one side at a time so two DuckDB relations sharing a
+/// Calls `__arrow_c_stream__()` lazily one side at a time so two `DuckDB` relations sharing a
 /// single connection never hold two concurrent open result streams.
 #[pyfunction]
+#[expect(clippy::too_many_arguments, reason = "PyO3 keyword arguments mirror the public Python link() API")]
 #[pyo3(signature = (left_obj, right_obj, model_toml = None, run_em = false, memory_budget_mb = 512, emit_rgraph_path = None, out_index_path = None, dataset = None, force_external_spill = false, build_golden = true))]
 fn link_arrow_streams<'py>(
     py: Python<'py>,
@@ -619,7 +627,7 @@ fn link_arrow_streams<'py>(
 
 /// Train Fellegi-Sunter `m`/`u` parameters via Multi-Pass Expectation-Maximization (unsupervised or semi-supervised).
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "PyO3 keyword arguments mirror the public Python train() API")]
 #[pyo3(signature = (stream_capsule, model_toml = None, max_iters = 25, u_sample_pairs = 200_000, memory_budget_mb = 512, labeled_pairs_json = None, labeled_weight = 1.0))]
 fn train_arrow_stream<'py>(
     py: Python<'py>,
@@ -657,8 +665,10 @@ fn train_arrow_stream<'py>(
         let mut labeled_pairs = Vec::new();
         if !parsed_labels.is_empty() {
             let mut key_to_id: HashMap<&str, RecordId> = HashMap::with_capacity(table.len());
-            for r in 0..table.len() {
-                let rid = RecordId(r as u32);
+            let n_recs = u32::try_from(table.len())
+                .map_err(|_| NativeErr::Value("table record count exceeds u32::MAX".to_string()))?;
+            for r in 0..n_recs {
+                let rid = RecordId(r);
                 key_to_id.insert(table.record_key(rid), rid);
             }
             let resolve = |s: &str| -> Option<RecordId> {
@@ -710,7 +720,7 @@ fn train_arrow_stream<'py>(
 
 /// Explain a pairwise match decision between two JSON record objects with full Fellegi-Sunter Waterfall breakdown.
 #[pyfunction]
-#[allow(clippy::similar_names)]
+#[expect(clippy::similar_names, reason = "record_a_json/record_b_json are public PyO3 keyword parameter names")]
 #[pyo3(signature = (record_a_json, record_b_json, model_toml = None))]
 fn explain_records_json(record_a_json: &str, record_b_json: &str, model_toml: Option<&str>) -> PyResult<String> {
     let left = parse_record_json_map(record_a_json)
@@ -795,9 +805,8 @@ fn validate_iin_bin_json(input: &str) -> String {
     }
 }
 
-#[pymodule]
-#[allow(clippy::used_underscore_items)]
-fn _rmatch(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_rmatch")]
+fn rmatch_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NativeIndex>()?;
     m.add_function(wrap_pyfunction!(dedupe_arrow_stream, m)?)?;

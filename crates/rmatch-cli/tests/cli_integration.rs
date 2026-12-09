@@ -121,6 +121,10 @@ fn cli_inspect_flag_ordering_unknown_flags_link_sources_and_report() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end CLI integration test covering external dedupe, eval, match, train, and bench"
+)]
 fn cli_external_glob_eval_match_and_semi_supervised_train() {
     let tmp = std::env::temp_dir().join(format!("rmatch_cli_ext_it_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);

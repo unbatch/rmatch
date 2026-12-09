@@ -428,7 +428,10 @@ fn cmd_train(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolution CLI helper handles EM, resolution, golden, index, rgraph, and HTML report outputs"
+)]
 fn execute_resolution_command(
     table: &RecordTable,
     dataset_tag: &str,
@@ -554,7 +557,7 @@ fn execute_resolution_command(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "dedupe subcommand orchestrates external and in-memory execution paths")]
 fn cmd_dedupe(args: &[String]) -> io::Result<()> {
     const VALUE_FLAGS: &[&str] = &[
         "--input",
@@ -749,7 +752,7 @@ fn cmd_link(args: &[String]) -> io::Result<()> {
     execute_resolution_command(&table, tag, model, &parsed)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "build-index subcommand orchestrates external and in-memory index builds")]
 fn cmd_build_index(args: &[String]) -> io::Result<()> {
     const VALUE_FLAGS: &[&str] = &[
         "--input",
@@ -931,7 +934,8 @@ fn cmd_match(args: &[String]) -> io::Result<()> {
         let qmap = parse_record_json_map(rec_json)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("invalid --record JSON: {e}")))?;
         let resp = idx.match_record_grouped(&qmap, top_k, min_prob, group_by_cluster);
-        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        let json = serde_json::to_string_pretty(&resp).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        println!("{json}");
         return Ok(());
     }
 
@@ -954,12 +958,13 @@ fn cmd_match(args: &[String]) -> io::Result<()> {
         let qmap = parse_record_json_map(trimmed)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("line {line_no}: invalid JSON record: {e}")))?;
         let resp = idx.match_record_grouped(&qmap, top_k, min_prob, group_by_cluster);
-        println!("{}", serde_json::to_string(&resp).unwrap());
+        let json = serde_json::to_string(&resp).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        println!("{json}");
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "eval subcommand computes pairwise and B-cubed precision/recall/F1 metrics")]
 fn cmd_eval(args: &[String]) -> io::Result<()> {
     const VALUE_FLAGS: &[&str] = &[
         "--clusters",
@@ -1022,12 +1027,12 @@ fn cmd_eval(args: &[String]) -> io::Result<()> {
         })?),
         None => truth_tbl.column_index("source"),
     };
-    let use_source_key = pred_src_col.is_some() && truth_src_col.is_some();
+    let source_cols = pred_src_col.zip(truth_src_col);
 
     let mut pred_map: HashMap<(&str, &str), &str> = HashMap::with_capacity(pred_tbl.len());
     for r in 0..pred_tbl.len() {
         let rid = RecordId(r as u32);
-        let src_val = if use_source_key { pred_tbl.get(rid, pred_src_col.unwrap()) } else { "" };
+        let src_val = source_cols.map_or("", |(pcol, _)| pred_tbl.get(rid, pcol));
         let key_val = pred_tbl.get(rid, pred_id_col);
         let cl_val = pred_tbl.get(rid, pred_cl_col);
         if let Some(prev_cl) = pred_map.insert((src_val, key_val), cl_val)
@@ -1053,7 +1058,7 @@ fn cmd_eval(args: &[String]) -> io::Result<()> {
 
     for r in 0..truth_tbl.len() {
         let rid = RecordId(r as u32);
-        let src_val = if use_source_key { truth_tbl.get(rid, truth_src_col.unwrap()) } else { "" };
+        let src_val = source_cols.map_or("", |(_, tcol)| truth_tbl.get(rid, tcol));
         let key = truth_tbl.get(rid, truth_id_col);
         if !seen_truth_keys.insert((src_val, key)) {
             return Err(io::Error::new(
@@ -1125,7 +1130,8 @@ fn cmd_eval(args: &[String]) -> io::Result<()> {
                 "f1": b3_f1,
             }
         });
-        println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+        let json = serde_json::to_string_pretty(&obj).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        println!("{json}");
     } else {
         println!(
             "rmatch eval | records={matched_records} truth_entities={} predicted_clusters={}",
@@ -1170,7 +1176,8 @@ fn cmd_inspect(args: &[String]) -> io::Result<()> {
             "sources": idx.source_names,
             "cluster_summary": idx.metadata.cluster_summary,
         });
-        println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+        let json = serde_json::to_string_pretty(&obj).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        println!("{json}");
     } else {
         println!("RMATCH01 Index: {}", path.display());
         println!("  Dataset:         {}", idx.provenance.dataset);
@@ -1323,7 +1330,10 @@ fn evaluate_external_contiguous_accuracy(
     AccuracyMetrics { true_positives: tp, false_positives: fp, false_negatives: fn_cnt, precision, recall, f1 }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "bench subcommand runs synthetic dataset resolution, indexing, and query latency benchmarks"
+)]
 fn cmd_bench(args: &[String]) -> io::Result<()> {
     const VALUE_FLAGS: &[&str] =
         &["--records", "--seed", "--queries", "--memory-budget-mb", "--spill-dir", "--threads"];
@@ -1467,7 +1477,8 @@ fn cmd_bench(args: &[String]) -> io::Result<()> {
         if latencies_us.is_empty() {
             0.0
         } else {
-            let idx = ((latencies_us.len() - 1) as f64 * p).round() as usize;
+            #[expect(clippy::cast_sign_loss, reason = "percentile p is clamped to [0.0, 1.0]")]
+            let idx = ((latencies_us.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
             latencies_us[idx]
         }
     };
@@ -1494,7 +1505,8 @@ fn cmd_bench(args: &[String]) -> io::Result<()> {
             "query_p95_us": pct(0.95),
             "query_p99_us": pct(0.99),
         });
-        println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+        let json = serde_json::to_string_pretty(&obj).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        println!("{json}");
     } else {
         println!("rmatch benchmark ({records} synthetic KZ/RU/Lat records, seed={seed})");
         println!("  Table heap:      {:.2} MiB", table.heap_bytes() as f64 / (1024.0 * 1024.0));
@@ -1526,7 +1538,11 @@ fn cmd_bench(args: &[String]) -> io::Result<()> {
 }
 
 /// Streaming external-memory billion-row-capable synthetic benchmark (zero full-table RAM allocation!).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "external benchmark orchestrates disk ingest, resolution, streaming index build, and query timing"
+)]
 fn run_external_bench(
     records: usize,
     seed: u64,
@@ -1800,7 +1816,8 @@ fn run_external_bench(
         if latencies_us.is_empty() {
             0.0
         } else {
-            let i = ((latencies_us.len() - 1) as f64 * p).round() as usize;
+            #[expect(clippy::cast_sign_loss, reason = "percentile p is clamped to [0.0, 1.0]")]
+            let i = ((latencies_us.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
             latencies_us[i]
         }
     };
@@ -1829,7 +1846,8 @@ fn run_external_bench(
             "query_p95_us": pct(0.95),
             "query_p99_us": pct(0.99),
         });
-        println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+        let json = serde_json::to_string_pretty(&obj).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        println!("{json}");
     } else {
         println!("rmatch EXTERNAL benchmark ({records} synthetic records, budget={mem_mb} MiB, seed={seed})");
         println!(

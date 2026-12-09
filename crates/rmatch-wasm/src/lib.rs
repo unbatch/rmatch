@@ -158,13 +158,13 @@ impl WasmRmatchIndex {
     #[must_use]
     #[wasm_bindgen(getter)]
     pub fn record_count(&self) -> u32 {
-        self.inner.record_count() as u32
+        self.inner.provenance.record_count
     }
 
     #[must_use]
     #[wasm_bindgen(getter)]
     pub fn cluster_count(&self) -> u32 {
-        self.inner.cluster_count() as u32
+        self.inner.provenance.cluster_count
     }
 
     /// Return provenance, model metadata, and cluster summary JSON.

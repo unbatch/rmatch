@@ -101,7 +101,13 @@ fn build_single_norm_col(
                         col
                     }));
                 }
-                handles.into_iter().map(|h| h.join().expect("norm worker panicked")).collect()
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(col) => col,
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    })
+                    .collect()
             });
             return StringColumn::concat(parts);
         }
@@ -274,7 +280,13 @@ impl TfTable {
                             build_column_tf(col)
                         }));
                     }
-                    handles.into_iter().map(|h| h.join().expect("tf worker panicked")).collect()
+                    handles
+                        .into_iter()
+                        .map(|h| match h.join() {
+                            Ok(col) => col,
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        })
+                        .collect()
                 });
                 return Self { per_comparison };
             }
@@ -318,38 +330,48 @@ impl TfTable {
     /// Decode from `RMATCH01`'s `TfDictSection`.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, format!("TfDictSection: {msg}"));
-        if bytes.len() < 8 {
-            return Err(bad("truncated header"));
-        }
-        let ver = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let (ver_bytes, rest) = bytes.split_first_chunk::<4>().ok_or_else(|| bad("truncated header"))?;
+        let ver = u32::from_le_bytes(*ver_bytes);
         if ver != 1 {
             return Err(bad("unsupported version"));
         }
-        let n_cols = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        if n_cols > (bytes.len() - 8) / 12 {
+        let (n_cols_bytes, mut cursor) = rest.split_first_chunk::<4>().ok_or_else(|| bad("truncated header"))?;
+        let n_cols =
+            usize::try_from(u32::from_le_bytes(*n_cols_bytes)).map_err(|_| bad("column count exceeds memory"))?;
+        if n_cols > cursor.len() / 12 {
             return Err(bad("column count exceeds payload size"));
         }
-        let mut pos = 8usize;
         let mut per_comparison = Vec::with_capacity(n_cols);
         for _ in 0..n_cols {
-            if pos + 12 > bytes.len() {
-                return Err(bad("truncated column header"));
-            }
-            let total_non_null = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-            let entry_count = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
-            pos += 12;
+            let (total_bytes, after_total) =
+                cursor.split_first_chunk::<8>().ok_or_else(|| bad("truncated column header"))?;
+            let (entry_bytes, after_hdr) =
+                after_total.split_first_chunk::<4>().ok_or_else(|| bad("truncated column header"))?;
+            let total_non_null = u64::from_le_bytes(*total_bytes);
+            let entry_count = usize::try_from(u32::from_le_bytes(*entry_bytes))
+                .map_err(|_| bad("entry count exceeds addressable memory"))?;
             let needed = entry_count.checked_mul(12).ok_or_else(|| bad("entry count overflow"))?;
-            if pos + needed > bytes.len() {
-                return Err(bad("truncated entries"));
-            }
+            let (entries_slice, next_cursor) =
+                after_hdr.split_at_checked(needed).ok_or_else(|| bad("truncated entries"))?;
             let mut counts: FastMap<u64, u32> =
                 FastMap::with_capacity_and_hasher(entry_count, crate::hash::FastHasher::default());
-            for _ in 0..entry_count {
-                let h = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-                let c = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
-                pos += 12;
+            let mut entry_cursor = entries_slice;
+            while let Some((pair_bytes, tail)) = entry_cursor.split_first_chunk::<12>() {
+                let h = u64::from_le_bytes([
+                    pair_bytes[0],
+                    pair_bytes[1],
+                    pair_bytes[2],
+                    pair_bytes[3],
+                    pair_bytes[4],
+                    pair_bytes[5],
+                    pair_bytes[6],
+                    pair_bytes[7],
+                ]);
+                let c = u32::from_le_bytes([pair_bytes[8], pair_bytes[9], pair_bytes[10], pair_bytes[11]]);
                 counts.insert(h, c);
+                entry_cursor = tail;
             }
+            cursor = next_cursor;
             per_comparison.push(ColumnTf { total_non_null, counts });
         }
         Ok(Self { per_comparison })
@@ -941,6 +963,7 @@ pub fn score_pair_fast(
 
 /// Produce a full per-field Waterfall explanation comparing two pre-normalized record slices.
 #[must_use]
+#[expect(clippy::too_many_arguments, reason = "public slice-based Waterfall explainer avoids extra wrapper struct")]
 pub fn explain_pair_slices(
     model: &ModelSpec,
     tf_table: Option<&TfTable>,
@@ -960,6 +983,10 @@ pub fn explain_pair_slices(
 /// Produce a full per-field Waterfall explanation with optional zero-copy [`TfColRef`] slices and
 /// optional normalized `swap_column` slices.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public extended Waterfall explainer accepts pre-normalized and swap slices"
+)]
 pub fn explain_pair_slices_ext(
     model: &ModelSpec,
     tf_cols: &[Option<TfColRef<'_>>],
@@ -1085,6 +1112,7 @@ pub fn json_value_to_record_map(val: &serde_json::Value) -> Result<HashMap<Strin
 
 /// Explain a pair of arbitrary JSON/map records under `model` (with optional `TfTable`).
 #[must_use]
+#[expect(clippy::implicit_hasher, reason = "public record explainer accepts standard HashMap<String, String>")]
 pub fn explain_record_maps(
     model: &ModelSpec,
     tf_table: Option<&TfTable>,
@@ -1101,6 +1129,7 @@ pub fn explain_record_maps(
 
 /// Explain a pair of arbitrary JSON/map records under `model` using zero-copy [`TfColRef`] slices.
 #[must_use]
+#[expect(clippy::implicit_hasher, reason = "public record explainer accepts standard HashMap<String, String>")]
 pub fn explain_record_maps_tf(
     model: &ModelSpec,
     tf_cols: &[Option<TfColRef<'_>>],
@@ -1223,7 +1252,10 @@ pub fn train_em(table: &RecordTable, base_model: &ModelSpec, cfg: &EmConfig) -> 
 }
 
 /// Same as [`train_em`], reusing pre-normalized comparison columns to avoid normalizing large tables twice.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-pass EM coordinates u-sampling, per-pass E/M updates, and calibration"
+)]
 pub fn train_em_with_norm(
     table: &RecordTable,
     base_model: &ModelSpec,
@@ -1663,6 +1695,10 @@ fn build_column_tf(col: &StringColumn) -> ColumnTf {
     ColumnTf { total_non_null, counts }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "parallel and serial u-probability random pair sampling share one entry point"
+)]
 fn sample_u_probabilities(
     table: &RecordTable,
     model: &ModelSpec,
@@ -1692,7 +1728,7 @@ fn sample_u_probabilities(
         }
         let mut sids: Vec<u16> = by_src.keys().copied().collect();
         sids.sort_unstable();
-        let buckets: Vec<Vec<u32>> = sids.into_iter().map(|s| by_src.remove(&s).unwrap()).collect();
+        let buckets: Vec<Vec<u32>> = sids.into_iter().filter_map(|s| by_src.remove(&s)).collect();
         if buckets.len() < 2 {
             return 0;
         }
@@ -1785,7 +1821,13 @@ fn sample_u_probabilities(
                         (sampled, lc, lt)
                     }));
                 }
-                handles.into_iter().map(|h| h.join().expect("u-sample worker panicked")).collect()
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(part) => part,
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    })
+                    .collect()
             });
             let mut total_sampled = 0usize;
             for (s_cnt, lc, lt) in partials {
@@ -2092,5 +2134,33 @@ levels = [
                 }
             }
         }
+    }
+
+    #[test]
+    fn tf_table_from_bytes_rejects_overflow_and_truncation() {
+        assert!(TfTable::from_bytes(&[]).is_err());
+        assert!(TfTable::from_bytes(&[1, 0, 0, 0]).is_err());
+
+        // n_cols = u32::MAX
+        let mut huge_cols = Vec::new();
+        huge_cols.extend_from_slice(&1u32.to_le_bytes());
+        huge_cols.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(TfTable::from_bytes(&huge_cols).is_err());
+
+        // 1 column with entry_count = u32::MAX (overflows entry_count * 12 on 32-bit, truncates on 64-bit)
+        let mut huge_entries = Vec::new();
+        huge_entries.extend_from_slice(&1u32.to_le_bytes());
+        huge_entries.extend_from_slice(&1u32.to_le_bytes());
+        huge_entries.extend_from_slice(&100u64.to_le_bytes());
+        huge_entries.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(TfTable::from_bytes(&huge_entries).is_err());
+
+        // 1 column with entry_count = 0x1555_5556 (overflows pos + needed on 32-bit)
+        let mut wrap_entries = Vec::new();
+        wrap_entries.extend_from_slice(&1u32.to_le_bytes());
+        wrap_entries.extend_from_slice(&1u32.to_le_bytes());
+        wrap_entries.extend_from_slice(&100u64.to_le_bytes());
+        wrap_entries.extend_from_slice(&0x1555_5555u32.to_le_bytes());
+        assert!(TfTable::from_bytes(&wrap_entries).is_err());
     }
 }

@@ -245,7 +245,6 @@ pub(crate) type ConflictKeyGroups = Vec<Vec<(u32, u64)>>;
 
 /// never evaluates intra-source pairs.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn cluster_records_with_sources(
     n: usize,
     scored_pairs: &[ScoredPair],
@@ -295,7 +294,10 @@ pub fn cluster_records_with_sources(
     cluster_records_from_wcc(n, &roots, scored_pairs, &cannot_links, &FastMap::default(), sources, cfg)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "WCC clustering orchestrates cannot-link refinement, anti-chaining, and CSR packing"
+)]
 pub(crate) fn cluster_records_from_wcc(
     n: usize,
     roots: &[u32],
@@ -556,7 +558,6 @@ fn refine_one_component(
     out_clusters.extend(subclusters);
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn refine_multi_components_ext(
     multi_comps: Vec<Vec<u32>>,
     multi_key_groups: &[ConflictKeyGroups],
@@ -640,7 +641,13 @@ pub(crate) fn refine_multi_components_ext(
                         (out, splits, conflicts)
                     }));
                 }
-                handles.into_iter().map(|h| h.join().expect("cluster refine worker panicked")).collect()
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(v) => v,
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    })
+                    .collect()
             });
             let total_cap: usize = partials.iter().map(|p| p.0.len()).sum();
             let mut all_out = Vec::with_capacity(total_cap);
@@ -671,6 +678,10 @@ pub(crate) fn refine_multi_components_ext(
 /// - present edge `(u, v)` => `prob(u, v) - cut_threshold`,
 /// - absent intra-source pair in `LinkOnly` mode => `0.0` (neutral, never evaluated),
 /// - absent edge `(u, v)` => `-missing_edge_penalty`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "correlation clustering combines dense matrix build, iterative cuts, and local moves"
+)]
 fn refine_component_correlation(
     comp: &[u32],
     edges: &[(usize, usize, f32)],
@@ -934,6 +945,7 @@ fn bfs_pos_distances(members: &[usize], k: usize, weights: &[f64], src: usize) -
 /// 2. Otherwise (for `m >= 4`), run 2-way negative-cut bisection from both the BFS-diameter endpoints
 ///    and the most-repulsive lowest-overlap pair, breaking weight ties by BFS distance, and return
 ///    the split with the most negative cut (`cut < -1e-9`).
+#[expect(clippy::too_many_lines, reason = "min-cut heuristic evaluates multiple deterministic bipartition seeds")]
 fn find_best_cluster_split(members: &[usize], k: usize, weights: &[f64]) -> Option<(Vec<usize>, Vec<usize>)> {
     let m = members.len();
     let d0 = bfs_pos_distances(members, k, weights, 0);
@@ -1109,7 +1121,10 @@ fn find_best_cluster_split(members: &[usize], k: usize, weights: &[f64]) -> Opti
     Some((part0, part1))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sparse correlation clustering handles large components with cannot-link constraints"
+)]
 fn refine_large_component_sparse(
     comp: &[u32],
     edges: &[(usize, usize, f32)],
@@ -1379,6 +1394,10 @@ fn refine_large_component_sparse(
 
 /// Build canonical Golden Records for every cluster using per-column survivorship strategies.
 #[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "public survivorship API takes standard HashMap<String, SurvivorshipStrategy>"
+)]
 pub fn build_golden_records(
     table: &RecordTable,
     clusters: &ClusterResult,

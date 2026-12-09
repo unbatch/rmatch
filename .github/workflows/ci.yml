@@ -111,6 +111,31 @@ jobs:
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p rmatch-wasm
       - run: cargo test --locked -p rmatch-wasm
 
+  miri:
+    name: Miri (Unsafe Soundness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      - name: Run Miri on rmatch-core unsafe modules
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
+        run: |
+          cargo miri test --locked -p rmatch-core --no-default-features --lib region::tests::owned_region_move_drop_empty_with_capacity_and_unaligned_shared
+          cargo miri test --locked -p rmatch-core --no-default-features --lib storage::tests
+          cargo miri test --locked -p rmatch-core --no-default-features --lib hash::tests
+          cargo miri test --locked -p rmatch-core --no-default-features --lib scoring::tests::tf_table_from_bytes_rejects_overflow_and_truncation
+          cargo miri test --locked -p rmatch-core --no-default-features --lib index::tests::open_bytes_rejects_overflowing_header_fields_cleanly
+          cargo miri test --locked -p rmatch-core --no-default-features --lib index::tests::public_probe_and_value_lookups_handle_extreme_indices_and_corrupt_csr_cleanly
+          cargo miri test --locked -p rmatch-core --no-default-features --lib index::tests::rmatch01_roundtrip_crc32c_and_realtime_match
+      - name: Run Miri on rmatch-ffi C-ABI tests
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
+        run: cargo miri test --locked -p rmatch-ffi --lib
+
   test-go:
     name: Test Go SDK (${{ matrix.os }})
     strategy:

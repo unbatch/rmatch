@@ -10,6 +10,10 @@ use rmatch_service::{WarmMode, mcp::handle_mcp_request};
 
 const MAX_STDIN_LINE_BYTES: usize = 1024 * 1024;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "stdio MCP binary entrypoint handles CLI flags, framed/line JSON-RPC reading, and dispatch"
+)]
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let mut args = Vec::with_capacity(raw_args.len());

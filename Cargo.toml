@@ -38,20 +38,22 @@ strip = "symbols"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+missing_safety_doc = "warn"
+await_holding_lock = "warn"
+large_futures = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
-cast_sign_loss = "allow"
-module_name_repetitions = "allow"
 missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-too_many_arguments = "allow"
-many_single_char_names = "allow"
-struct_excessive_bools = "allow"
-assert_is_empty = "allow"
-doc_markdown = "allow"
-implicit_hasher = "allow"
-too_many_lines = "allow"

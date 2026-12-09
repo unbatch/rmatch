@@ -1,4 +1,4 @@
-//! High-throughput string, token, numeric, date, geographic, and MinHash similarity primitives.
+//! High-throughput string, token, numeric, date, geographic, and `MinHash` similarity primitives.
 
 use crate::hash::{fnv1a_64, splitmix64};
 use crate::normalize::parse_date_days;
@@ -20,6 +20,7 @@ pub fn jaro(a: &str, b: &str) -> f64 {
     jaro_slice(&ca, &cb)
 }
 
+#[expect(clippy::many_single_char_names, reason = "standard Jaro algorithm variable notation (a, b, i, j, k)")]
 fn jaro_slice<T: PartialEq>(a: &[T], b: &[T]) -> f64 {
     let la = a.len();
     let lb = b.len();
@@ -200,7 +201,10 @@ pub fn damerau_levenshtein_sim(a: &str, b: &str) -> f64 {
 const STACK_TOKENS_CAP: usize = 32;
 
 /// Stack-backed token buffer avoiding heap allocations for strings with `<= 32` whitespace tokens.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline 32-token stack buffer intentionally avoids heap allocation on the hot path"
+)]
 enum TokenBuf<'a> {
     Stack { buf: [&'a str; STACK_TOKENS_CAP], len: usize },
     Heap(Vec<&'a str>),
@@ -294,7 +298,10 @@ pub fn jaccard_tokens(a: &str, b: &str) -> f64 {
 
 const STACK_TRIGRAMS_CAP: usize = 128;
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline 128-trigram stack buffer intentionally avoids heap allocation on the hot path"
+)]
 enum TrigramBuf {
     Stack { buf: [u64; STACK_TRIGRAMS_CAP], len: usize },
     Heap(Vec<u64>),
@@ -625,7 +632,11 @@ fn split_sep_stack<'a, 'b>(
     if heap.is_empty() { &stack[..n] } else { heap.as_slice() }
 }
 
-#[allow(clippy::similar_names)]
+#[expect(
+    clippy::similar_names,
+    clippy::too_many_lines,
+    reason = "pairwise alias matcher compares left/right alias lists with exact, token, and fuzzy fallbacks"
+)]
 fn alias_best_match_slices(aliases_a: &[&str], aliases_b: &[&str]) -> f64 {
     if aliases_a.is_empty() || aliases_b.is_empty() {
         return 0.0;
@@ -866,7 +877,7 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
     if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) { Some((lat, lon)) } else { None }
 }
 
-/// Compute MinHash signature of length `num_hashes` over character k-shingles (and whitespace tokens).
+/// Compute `MinHash` signature of length `num_hashes` over character k-shingles (and whitespace tokens).
 #[must_use]
 pub fn minhash_signature(text: &str, num_hashes: usize, shingle_k: usize) -> Vec<u64> {
     let mut sig = vec![u64::MAX; num_hashes];

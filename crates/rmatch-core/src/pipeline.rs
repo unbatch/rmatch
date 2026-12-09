@@ -60,6 +60,10 @@ pub fn run_resolution(table: &RecordTable, model: &ModelSpec, opts: &RunOptions)
 }
 
 /// Same as [`run_resolution`], reusing pre-normalized comparison columns (e.g. after `train_em_with_norm`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "in-memory resolution pipeline orchestrates blocking, transitive cannot-links, clustering, and survivorship"
+)]
 pub fn run_resolution_with_norm(
     table: &RecordTable,
     model: &ModelSpec,
@@ -430,6 +434,7 @@ pub fn top_clusters_from_table(
 /// - Date format variations (`YYYY-MM-DD` vs `DD.MM.YYYY`),
 /// - City spelling variants (`Астана` / `Astana`, `Алматы` / `Almaty`).
 #[must_use]
+#[expect(clippy::too_many_lines, reason = "synthetic benchmark generator embeds name tables and perturbation rules")]
 pub fn generate_synthetic_kz_dataset(num_records: usize, seed: u64) -> (RecordTable, Vec<u32>) {
     const FIRST_CYR: &[&str] = &[
         "Нұрлан",
@@ -650,7 +655,11 @@ pub fn render_html_report(
     )
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained HTML report template renders summary, histogram, and waterfalls"
+)]
+#[expect(clippy::too_many_arguments, reason = "internal report renderer takes pre-aggregated summary sections")]
 fn render_html_report_with_hist(
     title: &str,
     model: &ModelSpec,
@@ -761,6 +770,7 @@ th {{ color:var(--muted); font-weight:600; font-size:12px; text-transform:upperc
     // Histogram
     html.push_str("<section><h2>Match Probability Distribution (Scored Non-Vetoed Pairs)</h2><div class='hist'>");
     for (bin, &cnt) in hist.iter().enumerate() {
+        #[expect(clippy::cast_sign_loss, reason = "histogram bar percentage is non-negative in [0.0, 100.0]")]
         let pct = ((cnt as f64 / max_bin as f64) * 100.0).round() as u32;
         let lbl = if bin == 9 { ".9–1.0".to_string() } else { format!(".{bin}–.{}", bin + 1) };
         let _ = write!(

@@ -286,6 +286,10 @@ impl<R: BufRead> CsvStreamReader<R> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "RFC-4180 streaming CSV state machine is clearer as one transition table"
+    )]
     fn next_row(&mut self, row_buf: &mut Vec<u8>, field_ends: &mut Vec<usize>) -> io::Result<bool> {
         row_buf.clear();
         field_ends.clear();
@@ -1517,6 +1521,10 @@ pub fn write_pairs_external(path: &Path, store: &ExternalRecordStore, pairs: &Ex
 }
 
 /// Stream Golden Records directly from [`ExternalRecordStore`] + [`ExternalClusterResult`] to CSV, TSV, JSONL, or chunked Parquet.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "public survivorship API takes standard HashMap<String, SurvivorshipStrategy>"
+)]
 pub fn write_golden_records_external(
     path: &Path,
     store: &ExternalRecordStore,
@@ -1866,7 +1874,7 @@ fn dictionary_value_to_string(arr: &dyn Array, row: usize, depth: u8) -> Option<
 fn civil_iso_from_days(days: i32) -> String {
     let z = i64::from(days) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = (z - era * 146_097).cast_unsigned();
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe.cast_signed() + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);

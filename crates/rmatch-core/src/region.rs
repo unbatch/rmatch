@@ -2,7 +2,11 @@
 //!
 //! `Region<T>` caches a direct aligned `(ptr, len)` view so `as_slice()` and indexing are completely branchless.
 
+#[cfg(target_endian = "big")]
+compile_error!("RMATCH01 / RGRAPH01 zero-copy POD serialization requires a little-endian target");
+
 use std::fmt;
+use std::mem::ManuallyDrop;
 use std::ops::{Deref, Index};
 use std::ptr::NonNull;
 use std::slice::SliceIndex;
@@ -11,33 +15,56 @@ use std::sync::Arc;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
 
+mod private {
+    pub trait Sealed {}
+
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
 /// Sealed marker trait for little-endian plain-old-data primitives stored in binary sections.
 ///
 /// # Safety
-/// Every bit pattern must be valid for `Self`, and `Self` must have no padding bytes.
-pub unsafe trait Pod: Copy + Send + Sync + 'static {}
+/// Every bit pattern must be valid for `Self`, `Self` must have no padding bytes,
+/// `Self` must have no `Drop` glue, and `size_of::<Self>() > 0`.
+pub unsafe trait Pod: private::Sealed + Copy + Send + Sync + 'static {}
 
+// SAFETY: `u8` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for u8 {}
+// SAFETY: `u16` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for u16 {}
+// SAFETY: `u32` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for u32 {}
+// SAFETY: `u64` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for u64 {}
+// SAFETY: `i32` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for i32 {}
+// SAFETY: `i64` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for i64 {}
+// SAFETY: `f32` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for f32 {}
+// SAFETY: `f64` is a non-ZST primitive with no padding, no invalid bit patterns, and no drop glue.
 unsafe impl Pod for f64 {}
 
 /// View a slice of POD elements as raw little-endian bytes (on little-endian targets).
 #[must_use]
 #[inline]
 pub fn as_bytes<T: Pod>(slice: &[T]) -> &[u8] {
-    #[cfg(target_endian = "big")]
-    compile_error!("RMATCH01 / RGRAPH01 zero-copy POD serialization requires a little-endian target");
     // SAFETY: `T: Pod` has no padding or uninitialized bytes and `slice` is valid for its full byte length.
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
-enum RegionBacking<T: Pod> {
-    Owned(Vec<T>),
+enum RegionBacking {
+    /// Owned heap allocation stored as raw capacity so moving `Region` never retags `ptr`.
+    Owned {
+        cap: usize,
+    },
     Shared {
         buf: Arc<[u8]>,
         byte_offset: usize,
@@ -55,18 +82,36 @@ enum RegionBacking<T: Pod> {
 pub struct Region<T: Pod> {
     ptr: NonNull<T>,
     len: usize,
-    backing: RegionBacking<T>,
+    backing: RegionBacking,
 }
 
-// SAFETY: `T: Pod` is `Send + Sync`, all backing variants (`Vec<T>`, `Arc<[u8]>`, `Arc<Mmap>`) are `Send + Sync`,
-// and `Region<T>` exposes only immutable `&[T]` views after construction.
+impl<T: Pod> Drop for Region<T> {
+    fn drop(&mut self) {
+        if let RegionBacking::Owned { cap } = self.backing
+            && cap > 0
+        {
+            // SAFETY: `self.ptr`, `self.len`, and `cap` came from `ManuallyDrop<Vec<T>>` in `Region::owned`,
+            // `cap > 0` guarantees a live global-allocator buffer for `T`, and `Region::drop` runs once.
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr.as_ptr(), self.len, cap));
+            }
+        }
+    }
+}
+
+// SAFETY: `T: Pod` is `Send + Sync`, all backing variants (owned heap buffer, `Arc<[u8]>`, `Arc<Mmap>`)
+// are safe to transfer across threads, and `Region<T>` exposes only immutable `&[T]` views after construction.
 unsafe impl<T: Pod> Send for Region<T> {}
+// SAFETY: `T: Pod` is `Send + Sync`, all backing variants are thread-safe for concurrent shared reads,
+// and `Region<T>` exposes only immutable `&[T]` views after construction.
 unsafe impl<T: Pod> Sync for Region<T> {}
 
 impl<T: Pod> fmt::Debug for Region<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.backing {
-            RegionBacking::Owned(_) => f.debug_struct("Region::Owned").field("len", &self.len).finish_non_exhaustive(),
+            RegionBacking::Owned { .. } => {
+                f.debug_struct("Region::Owned").field("len", &self.len).finish_non_exhaustive()
+            }
             RegionBacking::Shared { byte_offset, .. } => f
                 .debug_struct("Region::Shared")
                 .field("byte_offset", byte_offset)
@@ -91,7 +136,7 @@ impl<T: Pod> Default for Region<T> {
 impl<T: Pod> Clone for Region<T> {
     fn clone(&self) -> Self {
         match &self.backing {
-            RegionBacking::Owned(v) => Self::owned(v.clone()),
+            RegionBacking::Owned { .. } => Self::owned(self.as_slice().to_vec()),
             RegionBacking::Shared { buf, byte_offset } => Self {
                 ptr: self.ptr,
                 len: self.len,
@@ -111,20 +156,18 @@ impl<T: Pod> Region<T> {
     /// Construct an owned region from a `Vec<T>`.
     #[must_use]
     pub fn owned(v: Vec<T>) -> Self {
+        let mut v = ManuallyDrop::new(v);
         let len = v.len();
-        let ptr = if len == 0 {
-            NonNull::dangling()
-        } else {
-            // SAFETY: non-empty `Vec<T>` has a non-null, aligned heap pointer that remains stable across moves.
-            unsafe { NonNull::new_unchecked(v.as_ptr().cast_mut()) }
-        };
-        Self { ptr, len, backing: RegionBacking::Owned(v) }
+        let cap = v.capacity();
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and aligned for `T` (dangling when `cap == 0`).
+        let ptr = unsafe { NonNull::new_unchecked(v.as_mut_ptr()) };
+        Self { ptr, len, backing: RegionBacking::Owned { cap } }
     }
 
     /// Construct an empty region.
     #[must_use]
     pub const fn empty() -> Self {
-        Self { ptr: NonNull::dangling(), len: 0, backing: RegionBacking::Owned(Vec::new()) }
+        Self { ptr: NonNull::dangling(), len: 0, backing: RegionBacking::Owned { cap: 0 } }
     }
 
     /// Construct a zero-copy region over an `Arc<[u8]>` range if aligned, else fall back to copying into `Owned`.
@@ -140,9 +183,10 @@ impl<T: Pod> Region<T> {
         }
         // SAFETY: `byte_offset < end <= buf.len()`.
         let raw_ptr = unsafe { buf.as_ptr().add(byte_offset) };
-        if (raw_ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
-            // SAFETY: `raw_ptr` is non-null, aligned to `T`, and valid for `len` elements while `Arc<[u8]>` lives.
-            let ptr = unsafe { NonNull::new_unchecked(raw_ptr.cast::<T>().cast_mut()) };
+        let typed_ptr = raw_ptr.cast::<T>();
+        if typed_ptr.is_aligned() {
+            // SAFETY: `typed_ptr` is non-null, aligned to `T`, and valid for `len` elements while `Arc<[u8]>` lives.
+            let ptr = unsafe { NonNull::new_unchecked(typed_ptr.cast_mut()) };
             Some(Self { ptr, len, backing: RegionBacking::Shared { buf, byte_offset } })
         } else {
             Self::from_le_bytes(&buf[byte_offset..end])
@@ -165,11 +209,12 @@ impl<T: Pod> Region<T> {
         }
         // SAFETY: `byte_offset < end <= mmap.len()`.
         let raw_ptr = unsafe { mmap.as_ptr().add(byte_offset) };
-        if !(raw_ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        let typed_ptr = raw_ptr.cast::<T>();
+        if !typed_ptr.is_aligned() {
             return None;
         }
-        // SAFETY: `raw_ptr` is non-null, aligned to `T`, and valid for `len` elements while `Arc<Mmap>` lives.
-        let ptr = unsafe { NonNull::new_unchecked(raw_ptr.cast::<T>().cast_mut()) };
+        // SAFETY: `typed_ptr` is non-null, aligned to `T`, and valid for `len` elements while `Arc<Mmap>` lives.
+        let ptr = unsafe { NonNull::new_unchecked(typed_ptr.cast_mut()) };
         Some(Self { ptr, len, backing: RegionBacking::Mapped { mmap, byte_offset } })
     }
 
@@ -249,9 +294,14 @@ impl<T: Pod> Region<T> {
         let len = bytes.len() / elem;
         let mut out: Vec<T> = Vec::with_capacity(len);
         if len > 0 {
-            // SAFETY: `T: Pod`, target is little-endian, and `out` has capacity for `bytes.len()` bytes.
+            // SAFETY: `bytes` and `out` do not overlap (`out` was freshly allocated), and `out` has
+            // capacity for `len` elements (`bytes.len()` bytes).
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            }
+            // SAFETY: `T: Pod` allows any bit pattern, target is little-endian, and all `len` elements
+            // were initialized by the byte copy above.
+            unsafe {
                 out.set_len(len);
             }
         }
@@ -345,5 +395,49 @@ mod tests {
         let shared: Arc<[u8]> = Arc::from(as_bytes(&[10u32, 20, 30, 40]));
         let sreg = Region::<u32>::from_shared_bytes(shared, 0, 4).unwrap();
         assert_eq!(sreg.as_slice(), &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn owned_region_move_drop_empty_with_capacity_and_unaligned_shared() {
+        fn take_and_read(r: Region<u32>) -> u32 {
+            let val = r[2];
+            drop(r);
+            val
+        }
+
+        // Empty / default regions must be safe to read, clone, and drop
+        let empty = Region::<u32>::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.clone().as_slice(), &[] as &[u32]);
+        let def: Region<u64> = Region::default();
+        assert!(def.is_empty());
+
+        // Empty Vec with non-zero capacity must deallocate cleanly without leaking or UB
+        let empty_cap: Region<u64> = Region::owned(Vec::with_capacity(32));
+        assert!(empty_cap.is_empty());
+        assert_eq!(empty_cap.as_slice(), &[] as &[u64]);
+        drop(empty_cap);
+
+        // Moving and cloning an Owned Region by value must keep cached pointers valid under Stacked Borrows
+        let r = Region::owned(vec![7u32, 8, 9, 10]);
+        let r_clone = r.clone();
+        assert_eq!(take_and_read(r), 9);
+        assert_eq!(r_clone.as_slice(), &[7, 8, 9, 10]);
+        drop(r_clone);
+
+        // Aligned Arc<[u8]> slice (zero-copy Shared variant) + clone + drop original
+        let vals: [u64; 2] = [0x1122_3344_5566_7788, 0xAABB_CCDD_EEFF_0011];
+        let aligned_shared: Arc<[u8]> = Arc::from(as_bytes(&vals));
+        let aligned = Region::<u64>::from_shared_bytes(aligned_shared, 0, 2).unwrap();
+        let aligned_clone = aligned.clone();
+        drop(aligned);
+        assert_eq!(aligned_clone.as_slice(), &vals);
+
+        // Unaligned Arc<[u8]> offset falls back cleanly to owned aligned copy
+        let mut raw = vec![0xFFu8];
+        raw.extend_from_slice(as_bytes(&vals));
+        let shared: Arc<[u8]> = Arc::from(raw);
+        let unaligned = Region::<u64>::from_shared_bytes(shared, 1, 2).unwrap();
+        assert_eq!(unaligned.as_slice(), &vals);
     }
 }

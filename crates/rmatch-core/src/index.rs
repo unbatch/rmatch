@@ -77,7 +77,8 @@ const DIR_ENTRY_BYTES: usize = 40;
 const MAX_SECTION_COUNT: usize = 128;
 
 /// Integrity verification level when opening an `RMATCH01` file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerifyMode {
     /// Verify header checksum and every section's CRC32C checksum plus structural bounds.
     Full,
@@ -85,6 +86,7 @@ pub enum VerifyMode {
     #[default]
     Structural,
     /// Verify header+directory checksum and section bounds only (`< 1 ms` open).
+    #[serde(alias = "trusted")]
     HeaderOnly,
 }
 
@@ -218,7 +220,8 @@ pub fn compute_score_histogram(scored_pairs: &[ScoredPair]) -> ([u64; 10], u64) 
         if p.vetoed {
             veto_count += 1;
         } else {
-            let bin = ((p.probability * 10.0).floor() as usize).min(9);
+            #[expect(clippy::cast_sign_loss, reason = "probability is clamped to [0.0, 1.0]")]
+            let bin = ((p.probability.clamp(0.0, 1.0) * 10.0).floor() as usize).min(9);
             hist[bin] += 1;
         }
     }
@@ -377,7 +380,8 @@ impl RmatchIndex {
 
     /// Build an [`RmatchIndex`] reusing pre-normalized columns, TF table, and scored-pair histogram telemetry.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "public builder accepts precomputed resolution artifacts")]
+    #[expect(clippy::too_many_lines, reason = "index builder packs all RMATCH01 sections sequentially")]
     pub fn build_with_parts(
         dataset: &str,
         table: &RecordTable,
@@ -621,6 +625,7 @@ impl RmatchIndex {
         Ok(written)
     }
 
+    #[expect(clippy::too_many_lines, reason = "serializer writes RMATCH01 header, section directory, and payloads")]
     fn write_to_writer<W: Write>(&self, w: &mut W) -> io::Result<u64> {
         let model_payload = ModelSectionPayload {
             model: self.model.clone(),
@@ -672,6 +677,8 @@ impl RmatchIndex {
         ];
 
         let dataset_bytes = self.provenance.dataset.as_bytes();
+        let dataset_len_u32 = u32::try_from(dataset_bytes.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "RMATCH01: dataset tag exceeds u32::MAX bytes"))?;
         let header_end = align_up((HEADER_FIXED_BYTES + dataset_bytes.len()) as u64, 8) as usize;
         let dir_end = header_end + sections.len() * DIR_ENTRY_BYTES;
         let meta_end = (dir_end + 8) as u64;
@@ -703,7 +710,7 @@ impl RmatchIndex {
         hdr.extend_from_slice(&self.provenance.cluster_count.to_le_bytes());
         hdr.extend_from_slice(&self.provenance.created_at.to_le_bytes());
         hdr.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        hdr.extend_from_slice(&(dataset_bytes.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&dataset_len_u32.to_le_bytes());
         hdr.extend_from_slice(dataset_bytes);
         hdr.resize(header_end, 0);
         for e in &entries {
@@ -813,10 +820,13 @@ impl RmatchIndex {
     #[must_use]
     #[inline]
     pub fn tf_col(&self, comp_idx: usize) -> Option<TfColRef<'_>> {
-        if self.tf_col_meta.len() >= (comp_idx + 1) * 3 {
-            let total_non_null = self.tf_col_meta[comp_idx * 3];
-            let start = self.tf_col_meta[comp_idx * 3 + 1] as usize;
-            let end = self.tf_col_meta[comp_idx * 3 + 2] as usize;
+        if let Some(meta_end) = comp_idx.checked_add(1).and_then(|v| v.checked_mul(3))
+            && self.tf_col_meta.len() >= meta_end
+        {
+            let base = meta_end - 3;
+            let total_non_null = self.tf_col_meta[base];
+            let start = usize::try_from(self.tf_col_meta[base + 1]).ok()?;
+            let end = usize::try_from(self.tf_col_meta[base + 2]).ok()?;
             if start <= end && end <= self.tf_hashes.len() && end <= self.tf_counts.len() {
                 return Some(TfColRef::Pod {
                     total_non_null,
@@ -834,7 +844,10 @@ impl RmatchIndex {
         (0..self.model.comparisons.len()).map(|i| self.tf_col(i)).collect()
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "RMATCH01 loader validates header, directory, sections, and structural bounds"
+    )]
     fn open_backing(backing: &Backing<'_>, verify: VerifyMode) -> io::Result<Self> {
         let raw = backing.as_bytes();
         let bad = |msg: &str| io::Error::new(ErrorKind::InvalidData, format!("RMATCH01: {msg}"));
@@ -844,40 +857,46 @@ impl RmatchIndex {
         if &raw[0..8] != RMATCH_MAGIC {
             return Err(bad("invalid magic (expected RMATCH01)"));
         }
-        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let version = read_u32_le(raw, 8).ok_or_else(|| bad("truncated header"))?;
         if version != RMATCH_FORMAT_VERSION {
             return Err(io::Error::new(ErrorKind::InvalidData, format!("RMATCH01: unsupported version {version}")));
         }
-        let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        let flags = read_u32_le(raw, 12).ok_or_else(|| bad("truncated header"))?;
         let incompat = flags & 0x0000_FFFF;
         if (incompat & !INCOMPAT_FLAG_POD_TF) != 0 {
             return Err(bad("unknown incompatible header flags"));
         }
         let require_pod_tf = (incompat & INCOMPAT_FLAG_POD_TF) != 0;
-        let record_count = u32::from_le_bytes(raw[16..20].try_into().unwrap());
-        let cluster_count = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-        let created_at = i64::from_le_bytes(raw[24..32].try_into().unwrap());
-        let section_count = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
-        let dataset_len_u64 = u64::from(u32::from_le_bytes(raw[36..40].try_into().unwrap()));
+        let record_count = read_u32_le(raw, 16).ok_or_else(|| bad("truncated header"))?;
+        let cluster_count = read_u32_le(raw, 20).ok_or_else(|| bad("truncated header"))?;
+        let created_at = read_i64_le(raw, 24).ok_or_else(|| bad("truncated header"))?;
+        let section_count_u32 = read_u32_le(raw, 32).ok_or_else(|| bad("truncated header"))?;
+        let dataset_len_u32 = read_u32_le(raw, 36).ok_or_else(|| bad("truncated header"))?;
+        let section_count =
+            usize::try_from(section_count_u32).map_err(|_| bad("section_count exceeds addressable memory"))?;
 
         if section_count > MAX_SECTION_COUNT {
             return Err(bad("section_count exceeds limit"));
         }
-        let dataset_end_u64 =
-            (HEADER_FIXED_BYTES as u64).checked_add(dataset_len_u64).ok_or_else(|| bad("dataset_len overflow"))?;
-        let header_end_u64 = align_up(dataset_end_u64, 8);
-        let dir_bytes_u64 =
-            (section_count as u64).checked_mul(DIR_ENTRY_BYTES as u64).ok_or_else(|| bad("directory size overflow"))?;
-        let dir_end_u64 = header_end_u64.checked_add(dir_bytes_u64).ok_or_else(|| bad("directory end overflow"))?;
-        let meta_end_u64 = dir_end_u64.checked_add(8).ok_or_else(|| bad("header crc end overflow"))?;
-        let dataset_end = usize::try_from(dataset_end_u64).map_err(|_| bad("dataset_len exceeds usize"))?;
-        let header_end = usize::try_from(header_end_u64).map_err(|_| bad("header_end exceeds usize"))?;
-        let dir_end = usize::try_from(dir_end_u64).map_err(|_| bad("dir_end exceeds usize"))?;
-        let meta_end = usize::try_from(meta_end_u64).map_err(|_| bad("meta_end exceeds usize"))?;
+        let dataset_end_u64 = (HEADER_FIXED_BYTES as u64)
+            .checked_add(u64::from(dataset_len_u32))
+            .ok_or_else(|| bad("dataset_len overflow"))?;
+        let header_end_u64 = checked_align_up(dataset_end_u64, 8).ok_or_else(|| bad("header alignment overflow"))?;
+        let dir_bytes_u64 = u64::from(section_count_u32)
+            .checked_mul(DIR_ENTRY_BYTES as u64)
+            .ok_or_else(|| bad("directory size overflow"))?;
+        let dir_end_u64 = header_end_u64.checked_add(dir_bytes_u64).ok_or_else(|| bad("directory offset overflow"))?;
+        let meta_end_u64 = dir_end_u64.checked_add(8).ok_or_else(|| bad("header checksum offset overflow"))?;
+
+        let dataset_end =
+            usize::try_from(dataset_end_u64).map_err(|_| bad("dataset_len exceeds addressable memory"))?;
+        let header_end = usize::try_from(header_end_u64).map_err(|_| bad("header_end exceeds addressable memory"))?;
+        let dir_end = usize::try_from(dir_end_u64).map_err(|_| bad("dir_end exceeds addressable memory"))?;
+        let meta_end = usize::try_from(meta_end_u64).map_err(|_| bad("header exceeds addressable memory"))?;
         if meta_end > raw.len() {
             return Err(bad("truncated header/directory"));
         }
-        let stored_hdr_crc = u64::from_le_bytes(raw[dir_end..meta_end].try_into().unwrap());
+        let stored_hdr_crc = read_u64_le(raw, dir_end).ok_or_else(|| bad("truncated header checksum"))?;
         let actual_hdr_crc = u64::from(crc32c(&raw[0..dir_end]));
         if stored_hdr_crc != actual_hdr_crc {
             return Err(bad("header/directory CRC32C mismatch"));
@@ -891,12 +910,12 @@ impl RmatchIndex {
         for i in 0..section_count {
             let off = header_end + i * DIR_ENTRY_BYTES;
             let e = DirEntry {
-                kind: u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()),
-                elem_size: u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()),
-                offset: u64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap()),
-                elem_len: u64::from_le_bytes(raw[off + 16..off + 24].try_into().unwrap()),
-                checksum: u64::from_le_bytes(raw[off + 24..off + 32].try_into().unwrap()),
-                flags: u64::from_le_bytes(raw[off + 32..off + 40].try_into().unwrap()),
+                kind: read_u32_le(raw, off).ok_or_else(|| bad("truncated directory entry"))?,
+                elem_size: read_u32_le(raw, off + 4).ok_or_else(|| bad("truncated directory entry"))?,
+                offset: read_u64_le(raw, off + 8).ok_or_else(|| bad("truncated directory entry"))?,
+                elem_len: read_u64_le(raw, off + 16).ok_or_else(|| bad("truncated directory entry"))?,
+                checksum: read_u64_le(raw, off + 24).ok_or_else(|| bad("truncated directory entry"))?,
+                flags: read_u64_le(raw, off + 32).ok_or_else(|| bad("truncated directory entry"))?,
             };
             let byte_len =
                 e.elem_len.checked_mul(u64::from(e.elem_size)).ok_or_else(|| bad("section byte_len overflow"))?;
@@ -920,7 +939,9 @@ impl RmatchIndex {
             if SectionKind::from_u32(e.kind).is_none() && (e.flags & SECTION_OPTIONAL) == 0 {
                 return Err(bad("unknown required section kind"));
             }
-            dir_map.insert(e.kind, e);
+            if dir_map.insert(e.kind, e).is_some() {
+                return Err(bad("duplicate section kind in directory"));
+            }
         }
 
         let slice_of = |k: SectionKind| -> io::Result<&[u8]> {
@@ -1007,22 +1028,22 @@ impl RmatchIndex {
                 (Region::empty(), Region::empty(), Region::owned(vec![0u64]), Region::empty())
             };
 
-        let n = usize::try_from(record_count).map_err(|_| bad("record_count exceeds usize"))?;
-        let c = usize::try_from(cluster_count).map_err(|_| bad("cluster_count exceeds usize"))?;
+        let n = usize::try_from(record_count).map_err(|_| bad("record_count exceeds addressable memory"))?;
+        let c = usize::try_from(cluster_count).map_err(|_| bad("cluster_count exceeds addressable memory"))?;
         let n_plus_1 = n.checked_add(1).ok_or_else(|| bad("record_count + 1 overflow"))?;
         let c_plus_1 = c.checked_add(1).ok_or_else(|| bad("cluster_count + 1 overflow"))?;
         let n_passes = model_payload.model.blocking.len();
-        let n_passes_2 = n_passes.checked_mul(2).ok_or_else(|| bad("blocking passes overflow"))?;
+        let n_passes_x2 = n_passes.checked_mul(2).ok_or_else(|| bad("blocking pass count overflow"))?;
         let n_comp = model_payload.model.comparisons.len();
-        let n_comp_3 = n_comp.checked_mul(3).ok_or_else(|| bad("comparison count overflow"))?;
+        let n_comp_x3 = n_comp.checked_mul(3).ok_or_else(|| bad("comparison count overflow"))?;
         let n_raw_cols = model_payload.column_names.len();
         let norm_slots = n_comp.checked_mul(n).ok_or_else(|| bad("norm slots overflow"))?;
-        let norm_slots_1 = norm_slots.checked_add(1).ok_or_else(|| bad("norm slots + 1 overflow"))?;
+        let norm_slots_plus_1 = norm_slots.checked_add(1).ok_or_else(|| bad("norm slots + 1 overflow"))?;
         let cold_slots = n_raw_cols.checked_mul(n).ok_or_else(|| bad("cold slots overflow"))?;
-        let cold_slots_1 = cold_slots.checked_add(1).ok_or_else(|| bad("cold slots + 1 overflow"))?;
-        let posting_keys_1 =
+        let cold_slots_plus_1 = cold_slots.checked_add(1).ok_or_else(|| bad("cold slots + 1 overflow"))?;
+        let block_posting_off_len =
             block_posting_keys.len().checked_add(1).ok_or_else(|| bad("block_posting_keys + 1 overflow"))?;
-        let snm_recs_1 = snm_recs.len().checked_add(1).ok_or_else(|| bad("snm_recs + 1 overflow"))?;
+        let snm_key_off_len = snm_recs.len().checked_add(1).ok_or_else(|| bad("snm_recs + 1 overflow"))?;
 
         let has_pod_tf = !tf_col_meta.is_empty();
         if record_to_cluster.len() != n
@@ -1033,15 +1054,15 @@ impl RmatchIndex {
             || key_hashes.len() != n
             || key_ids.len() != n
             || source_ids.len() != n
-            || norm_off.len() != norm_slots_1
-            || cold_off.len() != cold_slots_1
-            || block_pass_ranges.len() != n_passes_2
-            || block_fence_ranges.len() != n_passes_2
-            || block_posting_off.len() != posting_keys_1
-            || (has_pod_tf && (tf_col_meta.len() != n_comp_3 || tf_hashes.len() != tf_counts.len()))
+            || norm_off.len() != norm_slots_plus_1
+            || cold_off.len() != cold_slots_plus_1
+            || block_pass_ranges.len() != n_passes_x2
+            || block_fence_ranges.len() != n_passes_x2
+            || block_posting_off.len() != block_posting_off_len
+            || (has_pod_tf && (tf_col_meta.len() != n_comp_x3 || tf_hashes.len() != tf_counts.len()))
             || (!has_pod_tf && tf_table.per_comparison.len() != n_comp)
-            || (!snm_pass_ranges.is_empty() && snm_pass_ranges.len() != n_passes_2)
-            || snm_key_off.len() != snm_recs_1
+            || (!snm_pass_ranges.is_empty() && snm_pass_ranges.len() != n_passes_x2)
+            || snm_key_off.len() != snm_key_off_len
         {
             return Err(bad("structural length mismatch"));
         }
@@ -1201,19 +1222,39 @@ impl RmatchIndex {
     #[must_use]
     #[inline]
     pub fn norm_value(&self, comp_idx: usize, rec: RecordId) -> &str {
-        let slot = comp_idx * self.record_count() + rec.as_usize();
-        let s = self.norm_off[slot] as usize;
-        let e = self.norm_off[slot + 1] as usize;
-        std::str::from_utf8(&self.norm_blob[s..e]).unwrap_or("")
+        let Some(slot) = comp_idx.checked_mul(self.record_count()).and_then(|base| base.checked_add(rec.as_usize()))
+        else {
+            return "";
+        };
+        let Some(next_slot) = slot.checked_add(1) else {
+            return "";
+        };
+        let (Some(&s), Some(&e)) = (self.norm_off.get(slot), self.norm_off.get(next_slot)) else {
+            return "";
+        };
+        let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e)) else {
+            return "";
+        };
+        self.norm_blob.get(s..e).and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 
     #[must_use]
     #[inline]
     pub fn cold_value(&self, col_idx: usize, rec: RecordId) -> &str {
-        let slot = col_idx * self.record_count() + rec.as_usize();
-        let s = self.cold_off[slot] as usize;
-        let e = self.cold_off[slot + 1] as usize;
-        std::str::from_utf8(&self.cold_blob[s..e]).unwrap_or("")
+        let Some(slot) = col_idx.checked_mul(self.record_count()).and_then(|base| base.checked_add(rec.as_usize()))
+        else {
+            return "";
+        };
+        let Some(next_slot) = slot.checked_add(1) else {
+            return "";
+        };
+        let (Some(&s), Some(&e)) = (self.cold_off.get(slot), self.cold_off.get(next_slot)) else {
+            return "";
+        };
+        let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e)) else {
+            return "";
+        };
+        self.cold_blob.get(s..e).and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 
     /// Resolve an external record key string (or numeric `RecordId`) to a [`RecordId`] in `O(log N)`.
@@ -1240,19 +1281,25 @@ impl RmatchIndex {
     /// Probe `BlockingIndex` for pass `pass_idx` and key `hash` using the 4 KiB page-fence table (`<= 1` I/O page).
     #[must_use]
     pub fn probe_blocking_pass(&self, pass_idx: usize, key_hash: u64) -> &[u32] {
-        if pass_idx * 2 + 1 >= self.block_pass_ranges.len() {
+        let Some(base) = pass_idx.checked_mul(2) else {
+            return &[];
+        };
+        let Some(end_idx) = base.checked_add(1) else {
+            return &[];
+        };
+        if end_idx >= self.block_pass_ranges.len() || end_idx >= self.block_fence_ranges.len() {
             return &[];
         }
-        let k_start = self.block_pass_ranges[pass_idx * 2] as usize;
-        let k_end = self.block_pass_ranges[pass_idx * 2 + 1] as usize;
+        let k_start = self.block_pass_ranges[base] as usize;
+        let k_end = self.block_pass_ranges[end_idx] as usize;
         if k_start >= k_end {
             return &[];
         }
         let keys = &self.block_posting_keys[k_start..k_end];
 
         // Narrow to a single 512-entry (4 KiB) page using the fence index!
-        let f_start = self.block_fence_ranges[pass_idx * 2] as usize;
-        let f_end = self.block_fence_ranges[pass_idx * 2 + 1] as usize;
+        let f_start = self.block_fence_ranges[base] as usize;
+        let f_end = self.block_fence_ranges[end_idx] as usize;
         let (lo, hi) = if f_start < f_end {
             let fences = &self.block_fence_index[f_start..f_end];
             let p = fences.partition_point(|&fv| fv <= key_hash);
@@ -1290,11 +1337,20 @@ impl RmatchIndex {
     /// Probe a `SortedNeighborhood` pass using binary search over sorted normalized keys (`±window`).
     #[must_use]
     pub fn probe_snm_pass(&self, pass_idx: usize, normalized_query: &str, window: usize) -> &[u32] {
-        if normalized_query.is_empty() || pass_idx * 2 + 1 >= self.snm_pass_ranges.len() {
+        if normalized_query.is_empty() {
             return &[];
         }
-        let start = self.snm_pass_ranges[pass_idx * 2] as usize;
-        let end = self.snm_pass_ranges[pass_idx * 2 + 1] as usize;
+        let Some(base) = pass_idx.checked_mul(2) else {
+            return &[];
+        };
+        let Some(end_idx) = base.checked_add(1) else {
+            return &[];
+        };
+        if end_idx >= self.snm_pass_ranges.len() {
+            return &[];
+        }
+        let start = self.snm_pass_ranges[base] as usize;
+        let end = self.snm_pass_ranges[end_idx] as usize;
         if start >= end {
             return &[];
         }
@@ -1468,6 +1524,10 @@ impl RmatchIndex {
     /// Same as [`RmatchIndex::match_record`], optionally deduplicating hits by `cluster_id`
     /// (`group_by_cluster = true`) so each resolved entity appears at most once (keeping its best-scoring member).
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "online matcher combines blocking probe, pruned scoring, grouping, and explanation"
+    )]
     pub fn match_record_grouped(
         &self,
         query: &HashMap<String, String>,
@@ -1871,6 +1931,8 @@ impl StreamingRmatchWriter {
         let header_flags = COMPAT_FLAG_CHECKSUM_CRC32C | if has_pod_tf { INCOMPAT_FLAG_POD_TF } else { 0 };
 
         let dataset_bytes = self.dataset.as_bytes();
+        let dataset_len_u32 = u32::try_from(dataset_bytes.len())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "RMATCH01: dataset tag exceeds u32::MAX bytes"))?;
         let header_end = align_up((HEADER_FIXED_BYTES + dataset_bytes.len()) as u64, 8) as usize;
         let dir_end = header_end + self.entries.len() * DIR_ENTRY_BYTES;
         let mut hdr = Vec::with_capacity(dir_end + 8);
@@ -1881,7 +1943,7 @@ impl StreamingRmatchWriter {
         hdr.extend_from_slice(&self.cluster_count.to_le_bytes());
         hdr.extend_from_slice(&self.created_at.to_le_bytes());
         hdr.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        hdr.extend_from_slice(&(dataset_bytes.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&dataset_len_u32.to_le_bytes());
         hdr.extend_from_slice(dataset_bytes);
         hdr.resize(header_end, 0);
         for e in &self.entries {
@@ -1996,6 +2058,9 @@ impl Backing<'_> {
 }
 
 fn validate_offsets_u64(offsets: &[u64], max_len: u64, label: &str) -> io::Result<()> {
+    if offsets.first().copied().is_some_and(|first| first != 0) {
+        return Err(io::Error::new(ErrorKind::InvalidData, format!("RMATCH01: initial offset in {label} must be 0")));
+    }
     let mut prev = 0u64;
     for &v in offsets {
         if v < prev || v > max_len {
@@ -2010,6 +2075,9 @@ fn validate_offsets_u64(offsets: &[u64], max_len: u64, label: &str) -> io::Resul
 }
 
 fn validate_offsets_u32(offsets: &[u32], max_len: u32, label: &str) -> io::Result<()> {
+    if offsets.first().copied().is_some_and(|first| first != 0) {
+        return Err(io::Error::new(ErrorKind::InvalidData, format!("RMATCH01: initial offset in {label} must be 0")));
+    }
     let mut prev = 0u32;
     for &v in offsets {
         if v < prev || v > max_len {
@@ -2021,6 +2089,31 @@ fn validate_offsets_u32(offsets: &[u32], max_len: u32, label: &str) -> io::Resul
         prev = v;
     }
     Ok(())
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice = bytes.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7]]))
+}
+
+#[inline]
+fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
+    let slice = bytes.get(off..off.checked_add(8)?)?;
+    Some(i64::from_le_bytes([slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7]]))
+}
+
+const fn checked_align_up(v: u64, align: u64) -> Option<u64> {
+    match v.checked_add(align - 1) {
+        Some(added) => Some(added & !(align - 1)),
+        None => None,
+    }
 }
 
 const fn align_up(v: u64, align: u64) -> u64 {
@@ -2248,6 +2341,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end legacy RMATCH01 synthesis and upgrade test")]
     fn legacy_rmatch01_without_pod_tf_opens_matches_and_reserializes_cleanly() {
         let model = ModelSpec::default_person_kz();
         let mut t =
@@ -2372,5 +2466,81 @@ mod tests {
         crafted[8..12].copy_from_slice(&RMATCH_FORMAT_VERSION.to_le_bytes());
         crafted[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(RmatchIndex::open_bytes(&crafted, VerifyMode::HeaderOnly).is_err());
+    }
+
+    #[test]
+    fn open_bytes_rejects_overflowing_header_fields_cleanly() {
+        // dataset_len = u32::MAX must return InvalidData without integer overflow (especially on wasm32)
+        let mut hdr = vec![0u8; HEADER_FIXED_BYTES + 16];
+        hdr[0..8].copy_from_slice(RMATCH_MAGIC);
+        hdr[8..12].copy_from_slice(&RMATCH_FORMAT_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&COMPAT_FLAG_CHECKSUM_CRC32C.to_le_bytes());
+        hdr[32..36].copy_from_slice(&0u32.to_le_bytes()); // section_count = 0
+        hdr[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // dataset_len = u32::MAX
+        let err = RmatchIndex::open_bytes(&hdr, VerifyMode::HeaderOnly).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // dataset_len = u32::MAX - 39 (tests align_up near 32-bit wrap)
+        hdr[36..40].copy_from_slice(&(u32::MAX - 39).to_le_bytes());
+        let err = RmatchIndex::open_bytes(&hdr, VerifyMode::HeaderOnly).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // section_count > MAX_SECTION_COUNT
+        hdr[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        hdr[36..40].copy_from_slice(&0u32.to_le_bytes());
+        let err = RmatchIndex::open_bytes(&hdr, VerifyMode::HeaderOnly).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn public_probe_and_value_lookups_handle_extreme_indices_and_corrupt_csr_cleanly() {
+        let model = ModelSpec::default_person_kz();
+        let mut t =
+            RecordTable::new(vec!["name".into(), "iin_bin".into(), "dob".into(), "phone".into(), "city".into()]);
+        let s = t.intern_source("crm");
+        t.push_row("p1", s, &["Нұрлан Ахметов", "", "1990-05-14", "+7 701 555 12 34", "Астана"]);
+        let cl = cluster_records(t.len(), &[], &[], &ClusterConfig::default());
+        let idx = RmatchIndex::build("bounds_test", &t, &model, &cl, BlockingStats::default());
+
+        // Extreme pass_idx values (including usize::MAX / 2 + 1 which wraps `pass_idx * 2` to 0)
+        // must never overflow or wrap around to pass 0.
+        for bad_idx in [usize::MAX, usize::MAX - 1, usize::MAX / 2, (usize::MAX / 2) + 1] {
+            assert_eq!(idx.probe_blocking_pass(bad_idx, 0), &[] as &[u32]);
+            assert_eq!(idx.probe_snm_pass(bad_idx, "nurlan", 4), &[] as &[u32]);
+            assert!(idx.tf_col(bad_idx).is_none());
+            assert_eq!(idx.norm_value(bad_idx, RecordId(0)), "");
+            assert_eq!(idx.cold_value(bad_idx, RecordId(0)), "");
+        }
+        assert_eq!(idx.norm_value(0, RecordId(u32::MAX)), "");
+        assert_eq!(idx.cold_value(0, RecordId(u32::MAX)), "");
+
+        // Corrupt ClusterOff[0] = 1 (still monotonic with ClusterOff[1] = 1) must be rejected by Structural verify.
+        let mut bytes = idx.to_bytes().unwrap();
+        let section_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let dataset_len = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+        let header_end = align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8) as usize;
+        let mut coff_offset = None;
+        for i in 0..section_count {
+            let off = header_end + i * DIR_ENTRY_BYTES;
+            let kind = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if kind == SectionKind::ClusterOff as u32 {
+                coff_offset = Some(u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize);
+                break;
+            }
+        }
+        let coff = coff_offset.expect("ClusterOff section");
+        bytes[coff..coff + 4].copy_from_slice(&1u32.to_le_bytes());
+        let err = RmatchIndex::open_bytes(&bytes, VerifyMode::Structural).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // Duplicate section kind in directory (with recomputed header CRC) must be rejected.
+        let mut dup_bytes = idx.to_bytes().unwrap();
+        let dir_end = header_end + section_count * DIR_ENTRY_BYTES;
+        let kind0 = dup_bytes[header_end..header_end + 4].to_vec();
+        dup_bytes[header_end + DIR_ENTRY_BYTES..header_end + DIR_ENTRY_BYTES + 4].copy_from_slice(&kind0);
+        let new_crc = u64::from(crc32c(&dup_bytes[0..dir_end]));
+        dup_bytes[dir_end..dir_end + 8].copy_from_slice(&new_crc.to_le_bytes());
+        let dup_err = RmatchIndex::open_bytes(&dup_bytes, VerifyMode::HeaderOnly).unwrap_err();
+        assert_eq!(dup_err.kind(), ErrorKind::InvalidData);
     }
 }

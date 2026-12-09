@@ -1,7 +1,7 @@
 //! Fast non-cryptographic hashing for internal tables, blocking keys, and section checksums.
 //!
 //! Includes `FxHash` (`FastMap`/`FastSet`), 64-bit FNV-1a, splitmix64/Murmur-style mixing for
-//! MinHash shingles, and hardware-accelerated CRC32C (SSE4.2 on `x86_64`, slice-by-8 Castagnoli
+//! `MinHash` shingles, and hardware-accelerated CRC32C (SSE4.2 on `x86_64`, slice-by-8 Castagnoli
 //! fallback elsewhere).
 
 use std::collections::{HashMap, HashSet};
@@ -30,15 +30,13 @@ impl Hasher for FxHasher {
 
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let chunk: [u8; 8] = bytes[..8].try_into().unwrap();
-            self.add(u64::from_ne_bytes(chunk));
-            bytes = &bytes[8..];
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.add(u64::from_ne_bytes(*chunk));
+            bytes = rest;
         }
-        if bytes.len() >= 4 {
-            let chunk: [u8; 4] = bytes[..4].try_into().unwrap();
-            self.add(u64::from(u32::from_ne_bytes(chunk)));
-            bytes = &bytes[4..];
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.add(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
         }
         for &b in bytes {
             self.add(u64::from(b));
@@ -97,7 +95,7 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     fnv1a_64_update(FNV1A_64_OFFSET, bytes)
 }
 
-/// SplitMix64 bijective avalanche mixer (used for MinHash permutations and deterministic PRNG).
+/// `SplitMix64` bijective avalanche mixer (used for `MinHash` permutations and deterministic PRNG).
 #[must_use]
 #[inline]
 pub const fn splitmix64(mut x: u64) -> u64 {
@@ -162,7 +160,7 @@ pub fn crc32c_software_update(initial_crc: u32, bytes: &[u8]) -> u32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
+fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
 
     let mut crc = u64::from(!initial_crc);

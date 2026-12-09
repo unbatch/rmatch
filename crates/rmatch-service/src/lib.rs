@@ -1,11 +1,12 @@
 //! `rmatch-service`: Production HTTP/1.1 read-only real-time matching service (`rmatchd`),
-//! embedded Waterfall/Cluster Explorer UI, Prometheus metrics, OpenAPI 3.1, atomic hot-reload,
+//! embedded Waterfall/Cluster Explorer UI, Prometheus metrics, `OpenAPI` 3.1, atomic hot-reload,
 //! constant-time Bearer token auth, and native MCP endpoint (`POST /mcp`).
 
 pub mod mcp;
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -59,8 +60,12 @@ impl WarmMode {
     }
 }
 
+const fn redacted_opt<T>(v: Option<&T>) -> Option<&'static str> {
+    if v.is_some() { Some("[redacted]") } else { None }
+}
+
 /// Declarative TOML service configuration (`rmatchd.toml`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub index: Option<PathBuf>,
@@ -69,8 +74,8 @@ pub struct ServiceConfig {
     pub snapshot_dir: Option<PathBuf>,
     #[serde(default = "default_bind_addr")]
     pub bind: String,
-    #[serde(default = "default_verify_str")]
-    pub verify_mode: String,
+    #[serde(default)]
+    pub verify_mode: VerifyMode,
     #[serde(default)]
     pub warm_mode: WarmMode,
     /// Read/query Bearer API key for `/v1/*`, `/mcp`, and (unless `public_metrics = true`) `/metrics`.
@@ -79,6 +84,9 @@ pub struct ServiceConfig {
     /// Dedicated admin Bearer API key required for `/admin/*` endpoints.
     #[serde(default)]
     pub admin_api_key: Option<String>,
+    /// Explicitly allow binding to a non-loopback interface without `api_key` (default `false`).
+    #[serde(default)]
+    pub allow_unauthenticated: bool,
     /// Expose `/metrics` without Bearer auth when `api_key` is set (default `false`).
     #[serde(default)]
     pub public_metrics: bool,
@@ -91,12 +99,27 @@ pub struct ServiceConfig {
     pub max_batch_size: usize,
 }
 
-fn default_bind_addr() -> String {
-    "127.0.0.1:8090".to_string()
+impl fmt::Debug for ServiceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceConfig")
+            .field("index", &self.index)
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field("bind", &self.bind)
+            .field("verify_mode", &self.verify_mode)
+            .field("warm_mode", &self.warm_mode)
+            .field("api_key", &redacted_opt(self.api_key.as_ref()))
+            .field("admin_api_key", &redacted_opt(self.admin_api_key.as_ref()))
+            .field("allow_unauthenticated", &self.allow_unauthenticated)
+            .field("public_metrics", &self.public_metrics)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("max_batch_size", &self.max_batch_size)
+            .finish()
+    }
 }
 
-fn default_verify_str() -> String {
-    "structural".to_string()
+fn default_bind_addr() -> String {
+    "127.0.0.1:8090".to_string()
 }
 
 const fn default_max_batch_size() -> usize {
@@ -109,10 +132,11 @@ impl Default for ServiceConfig {
             index: None,
             snapshot_dir: None,
             bind: default_bind_addr(),
-            verify_mode: default_verify_str(),
+            verify_mode: VerifyMode::Structural,
             warm_mode: WarmMode::Hybrid,
             api_key: None,
             admin_api_key: None,
+            allow_unauthenticated: false,
             public_metrics: false,
             allowed_origins: Vec::new(),
             max_concurrency: None,
@@ -125,31 +149,35 @@ impl ServiceConfig {
     /// Parse a `rmatchd.toml` configuration string (rejecting unknown fields).
     pub fn from_toml_str(raw: &str) -> io::Result<Self> {
         toml::from_str(raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid rmatchd TOML: {e}")))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid rmatchd.toml: {e}")))
     }
 
     /// Parse a `rmatchd.toml` configuration file.
     pub fn from_toml_path(path: &Path) -> io::Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        toml::from_str(&raw)
+        Self::from_toml_str(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {}: {e}", path.display())))
     }
 
-    pub fn parsed_verify_mode(&self) -> io::Result<VerifyMode> {
-        match self.verify_mode.trim().to_ascii_lowercase().as_str() {
-            "structural" => Ok(VerifyMode::Structural),
-            "full" => Ok(VerifyMode::Full),
-            "header_only" | "trusted" => Ok(VerifyMode::HeaderOnly),
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid verify_mode '{other}': expected 'structural', 'full', or 'header_only'"),
-            )),
-        }
+    pub const fn parsed_verify_mode(&self) -> io::Result<VerifyMode> {
+        Ok(self.verify_mode)
     }
 }
 
-/// Runtime options passed to [`build_router_with_options`].
-#[derive(Debug, Clone)]
+/// Validate that binding `addr` without an `api_key` is only permitted on loopback interfaces
+/// unless `allow_unauthenticated` is explicitly enabled.
+pub fn check_bind_auth_policy(addr: SocketAddr, has_api_key: bool, allow_unauthenticated: bool) -> Result<(), String> {
+    if !has_api_key && !allow_unauthenticated && !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing to bind non-loopback address {addr} without --api-key / RMATCH_API_KEY \
+             (bind to 127.0.0.1, set an API key, or pass --allow-unauthenticated / allow_unauthenticated = true)"
+        ));
+    }
+    Ok(())
+}
+
+/// Runtime options passed to [`build_router_with_options`] and [`try_build_router_with_options`].
+#[derive(Clone)]
 pub struct ServiceOptions {
     pub index_path: Option<PathBuf>,
     pub snapshot_dir: Option<PathBuf>,
@@ -161,6 +189,23 @@ pub struct ServiceOptions {
     pub allowed_origins: Vec<String>,
     pub max_concurrency: Option<usize>,
     pub max_batch_size: usize,
+}
+
+impl fmt::Debug for ServiceOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceOptions")
+            .field("index_path", &self.index_path)
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field("verify_mode", &self.verify_mode)
+            .field("warm_mode", &self.warm_mode)
+            .field("api_key", &redacted_opt(self.api_key.as_ref()))
+            .field("admin_api_key", &redacted_opt(self.admin_api_key.as_ref()))
+            .field("public_metrics", &self.public_metrics)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("max_batch_size", &self.max_batch_size)
+            .finish()
+    }
 }
 
 impl Default for ServiceOptions {
@@ -380,33 +425,45 @@ impl std::fmt::Debug for BatchWorkerPool {
 }
 
 impl BatchWorkerPool {
-    fn new(num_threads: usize) -> Self {
-        let n = num_threads.clamp(1, 16);
+    fn new(num_threads: usize) -> io::Result<Self> {
+        if num_threads <= 1 {
+            return Ok(Self::inline());
+        }
+        let n = num_threads.min(16);
         let (tx, rx) = mpsc::channel::<BatchJob>();
         let rx = Arc::new(Mutex::new(rx));
         let mut workers = Vec::with_capacity(n);
         for i in 0..n {
             let rx_c = Arc::clone(&rx);
-            let handle = std::thread::Builder::new()
-                .name(format!("rmatch-batch-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let guard = rx_c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.recv()
-                        };
-                        match job {
-                            Ok(task) => {
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                            }
-                            Err(_) => break,
+            match std::thread::Builder::new().name(format!("rmatch-batch-{i}")).spawn(move || {
+                loop {
+                    let job = {
+                        let guard = rx_c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(task) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
                         }
+                        Err(_) => break,
                     }
-                })
-                .expect("failed to spawn rmatch batch worker thread");
-            workers.push(handle);
+                }
+            }) {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    drop(tx);
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                    return Err(e);
+                }
+            }
         }
-        Self { tx: Some(tx), workers, num_threads: n }
+        Ok(Self { tx: Some(tx), workers, num_threads: n })
+    }
+
+    const fn inline() -> Self {
+        Self { tx: None, workers: Vec::new(), num_threads: 1 }
     }
 
     fn execute_batch(
@@ -485,22 +542,35 @@ impl BatchWorkerPool {
 impl Drop for BatchWorkerPool {
     fn drop(&mut self) {
         self.tx.take();
-        for w in self.workers.drain(..) {
-            let _ = w.join();
+        let workers = std::mem::take(&mut self.workers);
+        if workers.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Avoid blocking a Tokio async worker thread on OS thread joins during drop.
+            handle.spawn_blocking(move || {
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+        } else {
+            for w in workers {
+                let _ = w.join();
+            }
         }
     }
 }
 
 /// Shared service state wrapping an atomically hot-reloadable zero-copy `RMATCH01` index.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServiceState {
     pub index: Arc<RwLock<Arc<RmatchIndex>>>,
     pub index_path: Arc<RwLock<Option<PathBuf>>>,
     pub snapshot_dir: Option<PathBuf>,
     pub verify_mode: VerifyMode,
     pub warm_mode: WarmMode,
-    pub api_key: Option<Arc<String>>,
-    pub admin_api_key: Option<Arc<String>>,
+    pub api_key: Option<Arc<str>>,
+    pub admin_api_key: Option<Arc<str>>,
     pub public_metrics: bool,
     allowed_origins: Arc<Vec<ParsedOrigin>>,
     pub max_batch_size: usize,
@@ -508,6 +578,25 @@ pub struct ServiceState {
     batch_pool: Arc<BatchWorkerPool>,
     reload_in_progress: Arc<AtomicBool>,
     pub metrics: Arc<ServiceMetrics>,
+}
+
+impl fmt::Debug for ServiceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceState")
+            .field("index_path", &self.index_path)
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field("verify_mode", &self.verify_mode)
+            .field("warm_mode", &self.warm_mode)
+            .field("api_key", &redacted_opt(self.api_key.as_ref()))
+            .field("admin_api_key", &redacted_opt(self.admin_api_key.as_ref()))
+            .field("public_metrics", &self.public_metrics)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("max_batch_size", &self.max_batch_size)
+            .field("batch_pool", &self.batch_pool)
+            .field("reload_in_progress", &self.reload_in_progress)
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ServiceState {
@@ -612,12 +701,36 @@ pub fn build_router(index: Arc<RmatchIndex>) -> Router {
 }
 
 /// Build the Axum HTTP router with production options (auth, snapshot containment, concurrency, warm policy).
+///
+/// Falls back to inline single-threaded batch execution if OS worker thread creation fails;
+/// prefer [`try_build_router_with_options`] when startup should fail fast on thread spawn errors.
 pub fn build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) -> Router {
     let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let default_permits = cpus.saturating_mul(2).clamp(4, 64);
     let permits = opts.max_concurrency.unwrap_or(default_permits).clamp(1, 256);
-    let api_key = opts.api_key.filter(|k| !k.trim().is_empty()).map(Arc::new);
-    let admin_api_key = opts.admin_api_key.filter(|k| !k.trim().is_empty()).map(Arc::new);
+    let batch_threads = cpus.min(8).min(permits).max(1);
+    let batch_pool = BatchWorkerPool::new(batch_threads).unwrap_or_else(|_| BatchWorkerPool::inline());
+    build_router_inner(index, opts, permits, batch_pool)
+}
+
+/// Fallible counterpart to [`build_router_with_options`] that propagates OS worker-pool spawn errors.
+pub fn try_build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) -> io::Result<Router> {
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let default_permits = cpus.saturating_mul(2).clamp(4, 64);
+    let permits = opts.max_concurrency.unwrap_or(default_permits).clamp(1, 256);
+    let batch_threads = cpus.min(8).min(permits).max(1);
+    let batch_pool = BatchWorkerPool::new(batch_threads)?;
+    Ok(build_router_inner(index, opts, permits, batch_pool))
+}
+
+fn build_router_inner(
+    index: Arc<RmatchIndex>,
+    opts: ServiceOptions,
+    permits: usize,
+    batch_pool: BatchWorkerPool,
+) -> Router {
+    let api_key: Option<Arc<str>> = opts.api_key.filter(|k| !k.trim().is_empty()).map(Arc::from);
+    let admin_api_key: Option<Arc<str>> = opts.admin_api_key.filter(|k| !k.trim().is_empty()).map(Arc::from);
     let snapshot_dir = opts
         .snapshot_dir
         .or_else(|| {
@@ -629,7 +742,6 @@ pub fn build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) 
         .map(|d| std::fs::canonicalize(&d).unwrap_or(d));
     let allowed_origins =
         Arc::new(opts.allowed_origins.iter().filter_map(|raw| parse_origin(raw.trim())).collect::<Vec<_>>());
-    let batch_threads = cpus.min(8).min(permits).max(1);
     let state = ServiceState {
         index: Arc::new(RwLock::new(index)),
         index_path: Arc::new(RwLock::new(opts.index_path)),
@@ -642,7 +754,7 @@ pub fn build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) 
         allowed_origins,
         max_batch_size: opts.max_batch_size.max(1),
         semaphore: Arc::new(Semaphore::new(permits)),
-        batch_pool: Arc::new(BatchWorkerPool::new(batch_threads)),
+        batch_pool: Arc::new(batch_pool),
         reload_in_progress: Arc::new(AtomicBool::new(false)),
         metrics: Arc::new(ServiceMetrics::default()),
     };
@@ -878,7 +990,7 @@ async fn handle_match(State(st): State<ServiceState>, Json(req): Json<MatchReque
         Err(err_resp) => return err_resp,
     };
     let elapsed = t0.elapsed();
-    st.metrics.observe_match_latency(elapsed.as_micros() as u64);
+    st.metrics.observe_match_latency(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
     let latency_ms = elapsed.as_secs_f64() * 1000.0;
     (
         StatusCode::OK,
@@ -1205,6 +1317,7 @@ async fn handle_mcp(State(st): State<ServiceState>, body: String) -> impl IntoRe
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "OpenAPI 3.1.0 JSON schema enumerates all rmatchd HTTP endpoints")]
 fn openapi_spec() -> Value {
     let bearer_sec = json!([{ "bearerAuth": [] }]);
     json!({
@@ -1380,6 +1493,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end HTTP, Explorer, Origin, Metrics, and MCP integration test")]
     async fn http_match_explorer_and_mcp_work_end_to_end() {
         let (table, _) = generate_synthetic_kz_dataset(40, 77);
         let model = ModelSpec::default_person_kz();
@@ -1543,6 +1657,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end auth and atomic hot-reload test exercises read/admin keys, containment, and reload swap"
+    )]
     async fn bearer_auth_and_atomic_hot_reload_work() {
         let tmp = std::env::temp_dir().join(format!("rmatchd_reload_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1676,6 +1794,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end origin, auth, reload conflict, and worker pool test")]
     async fn origin_edge_cases_admin_without_key_reload_conflict_and_bare_snapshot_dir() {
         let (table, _) = generate_synthetic_kz_dataset(20, 11);
         let model = ModelSpec::default_person_kz();
@@ -1795,7 +1914,7 @@ mod tests {
             allowed_origins: Arc::new(Vec::new()),
             max_batch_size: 100,
             semaphore: Arc::new(Semaphore::new(4)),
-            batch_pool: Arc::new(BatchWorkerPool::new(2)),
+            batch_pool: Arc::new(BatchWorkerPool::new(2).unwrap()),
             reload_in_progress: Arc::new(AtomicBool::new(true)),
             metrics: Arc::new(ServiceMetrics::default()),
         };
@@ -1803,7 +1922,7 @@ mod tests {
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
 
         // 5. BatchWorkerPool survives a panicked job and continues serving subsequent work
-        let pool = BatchWorkerPool::new(2);
+        let pool = BatchWorkerPool::new(2).unwrap();
         pool.tx
             .as_ref()
             .unwrap()
@@ -1901,5 +2020,80 @@ mod tests {
 
     fn r1_stats(res: &rmatch_core::pipeline::ResolutionOutput) -> rmatch_core::blocking::BlockingStats {
         res.blocking_stats.clone()
+    }
+
+    #[test]
+    fn debug_redacts_secrets_and_config_validates_strictly() {
+        let cfg = ServiceConfig {
+            api_key: Some("super-secret-read-key".to_string()),
+            admin_api_key: Some("super-secret-admin-key".to_string()),
+            ..ServiceConfig::default()
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("super-secret-read-key"), "ServiceConfig Debug leaked api_key: {cfg_dbg}");
+        assert!(!cfg_dbg.contains("super-secret-admin-key"), "ServiceConfig Debug leaked admin_api_key: {cfg_dbg}");
+        assert!(cfg_dbg.contains("api_key: Some(\"[redacted]\")"), "unexpected Debug format: {cfg_dbg}");
+        let cfg_none_dbg = format!("{:?}", ServiceConfig::default());
+        assert!(cfg_none_dbg.contains("api_key: None"), "unexpected None Debug format: {cfg_none_dbg}");
+
+        let opts = ServiceOptions {
+            api_key: Some("opts-read-secret".to_string()),
+            admin_api_key: Some("opts-admin-secret".to_string()),
+            ..ServiceOptions::default()
+        };
+        let opts_dbg = format!("{opts:?}");
+        assert!(!opts_dbg.contains("opts-read-secret"), "ServiceOptions Debug leaked api_key: {opts_dbg}");
+        assert!(!opts_dbg.contains("opts-admin-secret"), "ServiceOptions Debug leaked admin_api_key: {opts_dbg}");
+        assert!(opts_dbg.contains("api_key: Some(\"[redacted]\")"), "unexpected Debug format: {opts_dbg}");
+
+        let (table, _) = generate_synthetic_kz_dataset(10, 7);
+        let model = ModelSpec::default_person_kz();
+        let res = run_resolution(&table, &model, &RunOptions::default()).unwrap();
+        let idx = Arc::new(RmatchIndex::build("dbg_test", &table, &model, &res.clusters, res.blocking_stats));
+        let state = ServiceState {
+            index: Arc::new(RwLock::new(Arc::clone(&idx))),
+            index_path: Arc::new(RwLock::new(None)),
+            snapshot_dir: None,
+            verify_mode: VerifyMode::Structural,
+            warm_mode: WarmMode::None,
+            api_key: Some(Arc::from("state-read-secret")),
+            admin_api_key: Some(Arc::from("state-admin-secret")),
+            public_metrics: false,
+            allowed_origins: Arc::new(Vec::new()),
+            max_batch_size: 100,
+            semaphore: Arc::new(Semaphore::new(2)),
+            batch_pool: Arc::new(BatchWorkerPool::inline()),
+            reload_in_progress: Arc::new(AtomicBool::new(false)),
+            metrics: Arc::new(ServiceMetrics::default()),
+        };
+        let state_dbg = format!("{state:?}");
+        assert!(!state_dbg.contains("state-read-secret"), "ServiceState Debug leaked api_key: {state_dbg}");
+        assert!(!state_dbg.contains("state-admin-secret"), "ServiceState Debug leaked admin_api_key: {state_dbg}");
+        assert!(state_dbg.contains("api_key: Some(\"[redacted]\")"), "unexpected Debug format: {state_dbg}");
+
+        // BatchWorkerPool::new(1) stays inline with zero idle OS threads and still serves >=16 record batches
+        let single_pool = BatchWorkerPool::new(1).unwrap();
+        assert_eq!(single_pool.workers.len(), 0);
+        let batch_records: Vec<_> =
+            (0..20).map(|i| table.row_map(rmatch_core::storage::RecordId((i % table.len()) as u32))).collect();
+        assert_eq!(single_pool.execute_batch(&idx, batch_records, 3, 0.5, false).unwrap().len(), 20);
+
+        // ServiceConfig rejects unknown fields and parses typed verify_mode (including "trusted" alias)
+        assert!(ServiceConfig::from_toml_str("unknown_field = 123\n").is_err());
+        assert!(ServiceConfig::from_toml_str("verify_mode = \"bogus\"\n").is_err());
+        let trusted = ServiceConfig::from_toml_str("verify_mode = \"trusted\"\n").unwrap();
+        assert_eq!(trusted.verify_mode, VerifyMode::HeaderOnly);
+        let full = ServiceConfig::from_toml_str("verify_mode = \"full\"\n").unwrap();
+        assert_eq!(full.verify_mode, VerifyMode::Full);
+
+        // Bind auth policy: loopback allowed without api_key; 0.0.0.0 / [::] rejected unless api_key or allow_unauthenticated
+        let loopback: SocketAddr = "127.0.0.1:8090".parse().unwrap();
+        let any_v4: SocketAddr = "0.0.0.0:8090".parse().unwrap();
+        let any_v6: SocketAddr = "[::]:8090".parse().unwrap();
+        assert!(check_bind_auth_policy(loopback, false, false).is_ok());
+        assert!(check_bind_auth_policy(any_v4, false, false).is_err());
+        assert!(check_bind_auth_policy(any_v6, false, false).is_err());
+        assert!(check_bind_auth_policy(any_v4, true, false).is_ok());
+        assert!(check_bind_auth_policy(any_v4, false, true).is_ok());
     }
 }

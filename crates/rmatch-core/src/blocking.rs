@@ -1,4 +1,4 @@
-//! Bounded-RAM multi-pass blocking: Equi-blocking, Sorted Neighborhood (SNM), and MinHash LSH
+//! Bounded-RAM multi-pass blocking: Equi-blocking, Sorted Neighborhood (SNM), and `MinHash` LSH
 //! with external-memory disk-spilling, skew guards (`max_block_size`), and O(1) canonical pass
 //! deduplication.
 
@@ -199,7 +199,7 @@ enum PassSignature {
     Equi(Vec<u64>),
     /// Sorted rank per record (`u32::MAX` if absent/skipped) + window width for SNM pass.
     Snm { rank: Vec<u32>, window: usize },
-    /// Flattened `(record * bands + b)` non-zero band hashes (0 if skewed/missing) for MinHash LSH pass.
+    /// Flattened `(record * bands + b)` non-zero band hashes (0 if skewed/missing) for `MinHash` LSH pass.
     Lsh { bands: usize, hashes: Vec<u64> },
 }
 
@@ -502,6 +502,7 @@ pub fn extract_index_blocking_postings(table: &RecordTable, rules: &[BlockingRul
 
 /// Extract online query probe hashes for one blocking rule given an input record map.
 #[must_use]
+#[expect(clippy::implicit_hasher, reason = "public query API accepts standard HashMap<String, String>")]
 pub fn query_probe_hashes_for_rule(
     rule: &BlockingRule,
     record: &std::collections::HashMap<String, String>,
@@ -567,7 +568,11 @@ fn already_emitted(prior_sigs: &[PassSignature], a: RecordId, b: RecordId) -> bo
     prior_sigs.iter().any(|sig| sig.emitted_pair(a, b))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, reason = "internal pass helper passes precomputed blocking context")]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(clippy::unnecessary_wraps, reason = "disk-spilling I/O errors only occur on non-wasm targets")
+)]
 fn run_equi_pass<F>(
     table: &RecordTable,
     name: &str,
@@ -643,6 +648,7 @@ where
     Ok((stats, PassSignature::Equi(rec_keys)))
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal pair emitter passes blocking pass state without extra wrapper")]
 fn emit_sorted_block_entries<F>(
     table: &RecordTable,
     entries: &[(u64, u32)],
@@ -694,7 +700,11 @@ fn emit_sorted_block_entries<F>(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, reason = "internal pass helper passes precomputed blocking context")]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(clippy::unnecessary_wraps, reason = "disk-spilling I/O errors only occur on non-wasm targets")
+)]
 fn run_snm_pass<F>(
     table: &RecordTable,
     name: &str,
@@ -833,7 +843,8 @@ const MAX_SNM_MERGE_FANIN: usize = 128;
 
 /// External k-way merge-sort for `SortedNeighborhood` (bounded RAM under `--memory-budget-mb`).
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "external k-way merge-sort keeps run generation and merge loop cohesive")]
+#[expect(clippy::too_many_arguments, reason = "internal pass helper passes precomputed blocking context")]
 fn run_snm_pass_external<F>(
     table: &RecordTable,
     name: &str,
@@ -1062,7 +1073,11 @@ pub(crate) fn merge_snm_run_files(inputs: &[PathBuf], out_path: &std::path::Path
     w.flush()
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, reason = "internal pass helper passes LSH hyperparameters and blocking context")]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(clippy::unnecessary_wraps, reason = "disk-spilling I/O errors only occur on non-wasm targets")
+)]
 fn run_lsh_pass<F>(
     table: &RecordTable,
     name: &str,
@@ -1179,6 +1194,7 @@ where
     Ok((stats, PassSignature::Lsh { bands, hashes: all_hashes }))
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal LSH band emitter passes band dedup context")]
 fn emit_lsh_band_entries<F>(
     table: &RecordTable,
     entries: &[(u64, u32)],
@@ -1354,7 +1370,7 @@ impl SpillPartitions {
             loop {
                 match r.read_exact(&mut buf) {
                     Ok(()) => {
-                        let h = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                        let h = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
                         let sub = ((h >> shift) as usize) & fine_mask;
                         sub_writers[sub].write_all(&buf)?;
                     }
@@ -1387,8 +1403,8 @@ impl SpillPartitions {
         loop {
             match r.read_exact(&mut buf) {
                 Ok(()) => {
-                    let h = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-                    let id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                    let h = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+                    let id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
                     out.push((h, id));
                 }
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -1443,7 +1459,8 @@ struct BucketScoreOut {
 /// Multi-threaded spilled partition scoring under `--memory-budget-mb` (scores independent spill
 /// partitions in parallel while keeping total in-flight partition memory bounded by budget).
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "spilled parallel scorer dispatches Equi, SNM, and LSH passes in one loop")]
+#[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
 fn score_candidate_pairs_spilled_parallel(
     table: &RecordTable,
     model: &ModelSpec,
@@ -1559,14 +1576,14 @@ fn score_candidate_pairs_spilled_parallel(
                                     }
                                     out
                                 });
-                                *res_ref[p].lock().expect("spill res lock") = Some(outcome);
+                                *res_ref[p].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
                             }
                         });
                     }
                 });
 
                 for slot in results {
-                    if let Some(res) = slot.into_inner().expect("spill unwrap") {
+                    if let Some(res) = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
                         let out = res?;
                         pass_stats.blocks_total += out.blocks_total;
                         pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
@@ -1743,14 +1760,15 @@ fn score_candidate_pairs_spilled_parallel(
                                             }
                                             out
                                         });
-                                        *res_ref[p].lock().expect("lsh spill res lock") = Some(outcome);
+                                        *res_ref[p].lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                            Some(outcome);
                                     }
                                 });
                             }
                         });
 
                         for slot in results {
-                            if let Some(res) = slot.into_inner().expect("lsh spill unwrap") {
+                            if let Some(res) = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
                                 let out = res?;
                                 pass_stats.blocks_total += out.blocks_total;
                                 pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
@@ -1795,7 +1813,6 @@ fn score_candidate_pairs_spilled_parallel(
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
 fn score_candidate_pairs_parallel_impl(
     table: &RecordTable,
     model: &ModelSpec,
@@ -1884,7 +1901,12 @@ fn score_candidate_pairs_parallel_impl(
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "4-phase parallel equi-blocking keeps partition and merge stages together")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parallel pass helper takes precomputed scorer and blocking inputs"
+)]
+#[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
 fn run_equi_pass_parallel_score(
     table: &RecordTable,
     model: &ModelSpec,
@@ -1922,7 +1944,13 @@ fn run_equi_pass_parallel_score(
                 local
             }));
         }
-        handles.into_iter().map(|h| h.join().expect("equi hash worker panicked")).collect()
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
     });
 
     // Phase 2: Coalesce into 64 contiguous buckets and release thread-local buffers immediately
@@ -1955,7 +1983,11 @@ fn run_equi_pass_parallel_score(
                     if b >= PAR_BUCKETS {
                         break;
                     }
-                    let mut entries = slots_ref[b].lock().expect("bucket lock").take().unwrap_or_default();
+                    let mut entries = slots_ref[b]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .unwrap_or_default();
                     entries.sort_unstable();
                     let mut out = BucketScoreOut {
                         blocks_total: 0,
@@ -2008,7 +2040,7 @@ fn run_equi_pass_parallel_score(
                         }
                         i = j;
                     }
-                    *res_ref[b].lock().expect("res lock") = Some(out);
+                    *res_ref[b].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out);
                 }
             });
         }
@@ -2019,7 +2051,7 @@ fn run_equi_pass_parallel_score(
     let mut stats = PassBlockStats { pass_name: name.to_string(), ..PassBlockStats::default() };
     let mut all_scored = Vec::new();
     for slot in results {
-        if let Some(out) = slot.into_inner().expect("res unwrap") {
+        if let Some(out) = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
             stats.blocks_total += out.blocks_total;
             stats.blocks_skipped_skew += out.blocks_skipped_skew;
             stats.records_dropped_skew += out.records_dropped_skew;
@@ -2036,7 +2068,14 @@ fn run_equi_pass_parallel_score(
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "parallel SNM pass keeps sorting, rank building, and windowed scoring cohesive"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parallel pass helper takes precomputed scorer and blocking inputs"
+)]
 fn run_snm_pass_parallel_score(
     table: &RecordTable,
     model: &ModelSpec,
@@ -2168,7 +2207,13 @@ fn run_snm_pass_parallel_score(
                 (pairs_raw, pairs_emitted, local_scored)
             }));
         }
-        handles.into_iter().map(|h| h.join().expect("snm worker panicked")).collect()
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
     });
 
     let mut all_scored = Vec::new();
@@ -2182,7 +2227,15 @@ fn run_snm_pass_parallel_score(
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "parallel LSH pass keeps signature extraction and banded bucket scoring cohesive"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parallel pass helper takes LSH parameters and precomputed scorer"
+)]
+#[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
 fn run_lsh_pass_parallel_score(
     table: &RecordTable,
     model: &ModelSpec,
@@ -2266,7 +2319,11 @@ fn run_lsh_pass_parallel_score(
                         if b >= PAR_BUCKETS {
                             break;
                         }
-                        let mut entries = slots_ref[b].lock().expect("lsh bucket lock").take().unwrap_or_default();
+                        let mut entries = slots_ref[b]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                            .unwrap_or_default();
                         entries.sort_unstable();
                         let mut out = BucketScoreOut {
                             blocks_total: 0,
@@ -2332,14 +2389,14 @@ fn run_lsh_pass_parallel_score(
                             }
                             i = j;
                         }
-                        *res_ref[b].lock().expect("lsh res lock") = Some(out);
+                        *res_ref[b].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out);
                     }
                 });
             }
         });
 
         for slot in results {
-            if let Some(out) = slot.into_inner().expect("lsh res unwrap") {
+            if let Some(out) = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
                 stats.blocks_total += out.blocks_total;
                 stats.blocks_skipped_skew += out.blocks_skipped_skew;
                 stats.pairs_raw += out.pairs_raw;

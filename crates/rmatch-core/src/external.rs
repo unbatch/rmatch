@@ -135,8 +135,14 @@ pub struct DiskStringColumn {
 
 impl DiskStringColumn {
     fn open(blob_path: PathBuf, off_path: PathBuf, len: usize, byte_len: u64) -> io::Result<Self> {
-        let blob = map_region_file::<u8>(&blob_path, byte_len as usize)?;
-        let off = map_region_file::<u64>(&off_path, len + 1)?;
+        let blob_len = usize::try_from(byte_len).map_err(|_| {
+            io::Error::new(ErrorKind::InvalidData, "DiskStringColumn blob_len exceeds addressable memory")
+        })?;
+        let off_len = len
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "DiskStringColumn offset count overflow"))?;
+        let blob = map_region_file::<u8>(&blob_path, blob_len)?;
+        let off = map_region_file::<u64>(&off_path, off_len)?;
         blob.advise_random();
         off.advise_random();
         Ok(Self { blob, off, blob_path, off_path, len, byte_len })
@@ -306,6 +312,10 @@ impl ExternalRecordStoreBuilder {
         })
     }
 
+    /// Register or look up a source dataset name and return its [`SourceId`].
+    ///
+    /// # Panics
+    /// Panics if more than `u16::MAX` distinct source names are registered.
     pub fn intern_source(&mut self, name: &str) -> SourceId {
         if let Some(pos) = self.source_names.iter().position(|s| s == name) {
             return SourceId(pos as u16);
@@ -588,15 +598,22 @@ impl ExternalTfDict {
     #[must_use]
     #[inline]
     pub fn tf_col(&self, comp_idx: usize) -> Option<TfColRef<'_>> {
-        if self.col_meta.len() < (comp_idx + 1) * 3 {
+        let meta_end = comp_idx.checked_add(1).and_then(|v| v.checked_mul(3))?;
+        if self.col_meta.len() < meta_end {
             return None;
         }
-        let total_non_null = self.col_meta[comp_idx * 3];
-        let start = self.col_meta[comp_idx * 3 + 1] as usize;
-        let end = self.col_meta[comp_idx * 3 + 2] as usize;
+        let base = meta_end - 3;
+        let total_non_null = self.col_meta[base];
+        let start = usize::try_from(self.col_meta[base + 1]).ok()?;
+        let end = usize::try_from(self.col_meta[base + 2]).ok()?;
+        if start > end || end > self.hashes.len() || end > self.counts.len() {
+            return None;
+        }
         Some(TfColRef::Pod { total_non_null, hashes: &self.hashes[start..end], counts: &self.counts[start..end] })
     }
 
+    #[expect(clippy::too_many_lines, reason = "external TF builder streams per-column hash partitions to disk")]
+    #[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
     pub fn build(
         store: &ExternalRecordStore,
         model: &ModelSpec,
@@ -705,8 +722,10 @@ impl ExternalTfDict {
                     loop {
                         match r.read_exact(&mut buf) {
                             Ok(()) => {
-                                let h = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-                                let c = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                                let h = u64::from_le_bytes([
+                                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                                ]);
+                                let c = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
                                 pairs.push((h, c));
                             }
                             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
@@ -775,10 +794,10 @@ fn encode_scored_pair(sp: ScoredPair) -> [u8; SCORED_PAIR_RECORD_BYTES] {
 
 fn decode_scored_pair(buf: &[u8; SCORED_PAIR_RECORD_BYTES]) -> ScoredPair {
     ScoredPair {
-        left: RecordId(u32::from_le_bytes(buf[0..4].try_into().unwrap())),
-        right: RecordId(u32::from_le_bytes(buf[4..8].try_into().unwrap())),
-        weight: f32::from_le_bytes(buf[8..12].try_into().unwrap()),
-        probability: f32::from_le_bytes(buf[12..16].try_into().unwrap()),
+        left: RecordId(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+        right: RecordId(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]])),
+        weight: f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        probability: f32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
         vetoed: buf[16] != 0,
     }
 }
@@ -1109,7 +1128,8 @@ impl PairSink {
         if sp.vetoed {
             self.veto_count += 1;
         } else {
-            let bin = ((sp.probability * 10.0).floor() as usize).min(9);
+            #[expect(clippy::cast_sign_loss, reason = "probability is clamped to [0.0, 1.0]")]
+            let bin = ((sp.probability.clamp(0.0, 1.0) * 10.0).floor() as usize).min(9);
             self.score_histogram[bin] += 1;
         }
         Ok(())
@@ -1126,7 +1146,8 @@ impl PairSink {
 const WORKER_PAIR_FLUSH_BATCH: usize = 8_192;
 
 /// Execute the full billion-row external-memory Entity Resolution pipeline over a disk-backed [`ExternalRecordStore`].
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "external pipeline coordinates Equi, SNM, and LSH disk-spilled passes")]
+#[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
 pub fn run_external_resolution(
     store: &ExternalRecordStore,
     model: &ModelSpec,
@@ -1256,7 +1277,9 @@ pub fn run_external_resolution(
                                                                         {
                                                                             sink_ref
                                                                                 .lock()
-                                                                                .expect("pair sink lock")
+                                                                                .unwrap_or_else(
+                                                                                    std::sync::PoisonError::into_inner,
+                                                                                )
                                                                                 .write_batch(&local_pairs)?;
                                                                             local_pairs.clear();
                                                                         }
@@ -1269,20 +1292,24 @@ pub fn run_external_resolution(
                                                 i = j;
                                             }
                                             if !local_pairs.is_empty() {
-                                                sink_ref.lock().expect("pair sink lock").write_batch(&local_pairs)?;
+                                                sink_ref
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                    .write_batch(&local_pairs)?;
                                                 local_pairs.clear();
                                             }
                                             Ok(out)
                                         })(
                                         );
-                                        *res_ref[p].lock().expect("ext equi lock") = Some(outcome);
+                                        *res_ref[p].lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                            Some(outcome);
                                     }
                                 });
                             }
                         });
 
                         for slot in &results[batch_start..batch_end] {
-                            if let Some(res) = slot.lock().expect("ext equi drain").take() {
+                            if let Some(res) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                                 let out = res?;
                                 pass_stats.blocks_total += out.blocks_total;
                                 pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
@@ -1431,7 +1458,10 @@ pub fn run_external_resolution(
                                                     if let Some(sp) = score_pair_ext_thresholded(
                                                         &scorer, model, store, &tf_dict, lo, hi,
                                                     ) {
-                                                        pair_sink.lock().expect("pair sink lock").write_one(sp)?;
+                                                        pair_sink
+                                                            .lock()
+                                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                            .write_one(sp)?;
                                                     }
                                                 }
                                             }
@@ -1553,8 +1583,14 @@ pub fn run_external_resolution(
                                             buf
                                         }));
                                     }
-                                    hs.into_iter().map(|h| h.join().expect("ext lsh hash worker panicked")).collect()
-                                });
+                                    let mut out = Vec::with_capacity(hs.len());
+                                    for h in hs {
+                                        let buf =
+                                            h.join().map_err(|_| io::Error::other("ext lsh hash worker panicked"))?;
+                                        out.push(buf);
+                                    }
+                                    Ok::<_, io::Error>(out)
+                                })?;
                                 for cbuf in chunks {
                                     hw.write_all(crate::region::as_bytes(&cbuf))?;
                                 }
@@ -1682,7 +1718,9 @@ pub fn run_external_resolution(
                                                                                 {
                                                                                     sink_ref
                                                                                         .lock()
-                                                                                        .expect("pair sink lock")
+                                                                                        .unwrap_or_else(
+                                                                                            std::sync::PoisonError::into_inner,
+                                                                                        )
                                                                                         .write_batch(&local_pairs)?;
                                                                                     local_pairs.clear();
                                                                                 }
@@ -1697,20 +1735,23 @@ pub fn run_external_resolution(
                                                     if !local_pairs.is_empty() {
                                                         sink_ref
                                                             .lock()
-                                                            .expect("pair sink lock")
+                                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                             .write_batch(&local_pairs)?;
                                                         local_pairs.clear();
                                                     }
                                                     Ok(out)
                                                 })();
-                                                *res_ref[p].lock().expect("ext lsh lock") = Some(outcome);
+                                                *res_ref[p].lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                                    Some(outcome);
                                             }
                                         });
                                     }
                                 });
 
                                 for slot in &results[batch_start..batch_end] {
-                                    if let Some(res) = slot.lock().expect("ext lsh drain").take() {
+                                    if let Some(res) =
+                                        slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+                                    {
                                         let out = res?;
                                         pass_stats.blocks_total += out.blocks_total;
                                         pass_stats.blocks_skipped_skew += out.blocks_skipped_skew;
@@ -1760,7 +1801,7 @@ pub fn run_external_resolution(
     }
 
     drop(prior_passes);
-    let mut sink = pair_sink.into_inner().expect("pair sink unwrap");
+    let mut sink = pair_sink.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     sink.writer.flush()?;
     drop(sink.writer);
 
@@ -1785,7 +1826,10 @@ pub fn run_external_resolution(
 }
 
 /// File-backed or in-memory Afforest WCC + anti-chaining clustering producing a `Region`-backed [`ExternalClusterResult`].
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "external clustering combines mmap Afforest WCC, refinement, and CSR emission"
+)]
 fn cluster_external(
     store: &ExternalRecordStore,
     model: &ModelSpec,
@@ -2165,7 +2209,7 @@ fn cluster_external(
 #[inline]
 fn read_u32_mmap(mm: &MmapMut, idx: usize) -> u32 {
     let off = idx * 4;
-    u32::from_le_bytes(mm[off..off + 4].try_into().unwrap())
+    u32::from_le_bytes([mm[off], mm[off + 1], mm[off + 2], mm[off + 3]])
 }
 
 #[inline]
@@ -2216,6 +2260,10 @@ fn uf_union_slice(parent: &mut [u32], mut u: usize, mut v: usize) {
 
 /// Stream Golden Records one cluster at a time directly from [`ExternalRecordStore`] + [`ExternalClusterResult`]
 /// without ever allocating a full `Vec<GoldenRecord>` in RAM.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "public survivorship API takes standard HashMap<String, SurvivorshipStrategy>"
+)]
 pub fn stream_golden_records<F>(
     store: &ExternalRecordStore,
     clusters: &ExternalClusterResult,
@@ -2314,7 +2362,7 @@ fn pick_ext_surviving<'a>(
 
 /// Write a full, CRC32C-verified `RMATCH01` index directly from [`ExternalRecordStore`] and
 /// [`ExternalResolutionOutput`] using `StreamingRmatchWriter` — zero giant `Vec<u8>` buffer in RAM!
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "streaming RMATCH01 writer emits all 29 binary sections in wire order")]
 pub fn write_rmatch01_streaming(
     out_path: &Path,
     dataset: &str,
@@ -2766,8 +2814,8 @@ fn read_u64_u32_file(path: &Path) -> io::Result<Vec<(u64, u32)>> {
     loop {
         match r.read_exact(&mut buf) {
             Ok(()) => {
-                let h = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-                let id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                let h = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+                let id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 out.push((h, id));
             }
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
@@ -2777,7 +2825,7 @@ fn read_u64_u32_file(path: &Path) -> io::Result<Vec<(u64, u32)>> {
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "internal streaming helper updates multiple parallel section writers")]
 fn emit_radix_postings(
     p_paths: &[PathBuf],
     max_block_size: usize,
@@ -2988,5 +3036,8 @@ mod tests {
         .unwrap();
         assert_eq!(ext.blocking_stats.total_pairs_emitted, mem.blocking_stats.total_pairs_emitted);
         assert_eq!(ext.clusters.summary.cluster_count, mem.clusters.summary.cluster_count);
+        for bad_idx in [usize::MAX, usize::MAX / 3, (usize::MAX / 3) + 1] {
+            assert!(ext.tf_dict.tf_col(bad_idx).is_none());
+        }
     }
 }
