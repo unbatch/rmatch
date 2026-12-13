@@ -260,6 +260,7 @@ fn read_tables_from_spec(spec: &str, source_name: &str, id_column: Option<&str>)
     Ok(table)
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
 fn load_labeled_pairs(path: &Path, table: &RecordTable) -> io::Result<Vec<(RecordId, RecordId, bool)>> {
     let labels_tbl = read_table(path, "labels", None)?;
     let mut key_to_rid: HashMap<&str, RecordId> = HashMap::with_capacity(table.len());
@@ -965,6 +966,11 @@ fn cmd_match(args: &[String]) -> io::Result<()> {
 }
 
 #[expect(clippy::too_many_lines, reason = "eval subcommand computes pairwise and B-cubed precision/recall/F1 metrics")]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row counts and interned cluster IDs fit in u32")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pairwise and B-cubed evaluation metrics intentionally convert integer counts to f64"
+)]
 fn cmd_eval(args: &[String]) -> io::Result<()> {
     const VALUE_FLAGS: &[&str] = &[
         "--clusters",
@@ -1282,6 +1288,7 @@ fn build_bench_miss_query(q: usize) -> HashMap<String, String> {
 }
 
 /// Exact O(N) streaming Pairwise accuracy over contiguous entity runs encoded in a 1-bit/record bitset.
+#[expect(clippy::cast_precision_loss, reason = "precision and recall ratios intentionally convert pair counts to f64")]
 fn evaluate_external_contiguous_accuracy(
     records: usize,
     entity_starts: &[u64],
@@ -1333,6 +1340,14 @@ fn evaluate_external_contiguous_accuracy(
 #[expect(
     clippy::too_many_lines,
     reason = "bench subcommand runs synthetic dataset resolution, indexing, and query latency benchmarks"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "benchmark record indices and clamped percentile indices fit in u32/usize"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "benchmark throughput, MiB sizing, and latency percentiles intentionally use f64"
 )]
 fn cmd_bench(args: &[String]) -> io::Result<()> {
     const VALUE_FLAGS: &[&str] =
@@ -1542,6 +1557,14 @@ fn cmd_bench(args: &[String]) -> io::Result<()> {
     clippy::too_many_lines,
     clippy::too_many_arguments,
     reason = "external benchmark orchestrates disk ingest, resolution, streaming index build, and query timing"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "synthetic RNG indexing, bounded RecordId indices, and clamped percentile indices fit target integers"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "benchmark throughput, MiB sizing, and latency percentiles intentionally use f64"
 )]
 fn run_external_bench(
     records: usize,

@@ -55,6 +55,11 @@ pub struct TempWorkDir {
 }
 
 impl TempWorkDir {
+    /// Create a unique temporary working directory under `base_dir` (or the OS temp directory).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating the directory fails.
     pub fn create(prefix: &str, base_dir: Option<&Path>) -> io::Result<Arc<Self>> {
         let seq = EXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = base_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
@@ -166,13 +171,73 @@ impl DiskStringColumn {
         self.byte_len
     }
 
+    /// Return the UTF-8 string stored at row `idx`, validating offset bounds and UTF-8 encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if `idx >= self.len()`, if the mapped offset bounds
+    /// overflow `usize` or are out of range/inverted, or if the backing spill file contains
+    /// invalid UTF-8 bytes.
+    #[inline]
+    pub fn try_get(&self, idx: usize) -> io::Result<&str> {
+        let (Some(&raw_s), Some(&raw_e)) = (self.off.get(idx), idx.checked_add(1).and_then(|i| self.off.get(i))) else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("DiskStringColumn index {idx} out of bounds (len={})", self.len),
+            ));
+        };
+        let s = usize::try_from(raw_s).map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "corrupted spill file {}: start offset {raw_s} exceeds usize::MAX at row {idx}",
+                    self.off_path.display()
+                ),
+            )
+        })?;
+        let e = usize::try_from(raw_e).map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "corrupted spill file {}: end offset {raw_e} exceeds usize::MAX at row {idx}",
+                    self.off_path.display()
+                ),
+            )
+        })?;
+        let bytes = self.blob.get(s..e).ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "corrupted spill file {}: offset range {s}..{e} out of bounds (blob_len={}) at row {idx}",
+                    self.blob_path.display(),
+                    self.blob.len(),
+                ),
+            )
+        })?;
+        std::str::from_utf8(bytes).map_err(|err| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "corrupted spill file {}: invalid UTF-8 at row {idx} (bytes {s}..{e}): {err}",
+                    self.blob_path.display(),
+                ),
+            )
+        })
+    }
+
+    /// Return the UTF-8 string stored at row `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.len()`, if the mapped offset bounds are out of range or inverted,
+    /// or if the backing spill file contains invalid UTF-8 bytes. For a non-panicking version,
+    /// use [`DiskStringColumn::try_get`].
     #[must_use]
     #[inline]
     pub fn get(&self, idx: usize) -> &str {
-        let s = self.off[idx] as usize;
-        let e = self.off[idx + 1] as usize;
-        // SAFETY: only valid UTF-8 `&str` bytes were written by `DiskStringColumnWriter`.
-        unsafe { std::str::from_utf8_unchecked(&self.blob[s..e]) }
+        let res = self.try_get(idx);
+        assert!(res.is_ok(), "{}", res.as_ref().err().map_or_else(String::new, ToString::to_string));
+        res.unwrap_or("")
     }
 
     #[must_use]
@@ -233,6 +298,11 @@ impl std::fmt::Debug for ExternalRecordStoreBuilder {
 
 impl ExternalRecordStoreBuilder {
     /// Create a new streaming external-memory store for `column_names` and `model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if `model` fails validation, or an I/O error if creating
+    /// the temporary work directory or column spill files fails.
     pub fn create(column_names: Vec<String>, model: &ModelSpec, spill_dir: Option<&Path>) -> io::Result<Self> {
         model.validate()?;
         let work_dir = TempWorkDir::create("extstore", spill_dir)?;
@@ -316,6 +386,7 @@ impl ExternalRecordStoreBuilder {
     ///
     /// # Panics
     /// Panics if more than `u16::MAX` distinct source names are registered.
+    #[expect(clippy::cast_possible_truncation, reason = "source_names length is asserted to stay below u16::MAX")]
     pub fn intern_source(&mut self, name: &str) -> SourceId {
         if let Some(pos) = self.source_names.iter().position(|s| s == name) {
             return SourceId(pos as u16);
@@ -351,6 +422,12 @@ impl ExternalRecordStoreBuilder {
     }
 
     /// Stream one row directly to disk (normalizes comparison & swap columns inline).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if the row count would exceed `u32::MAX - 1`, or an
+    /// I/O error if writing to spill files fails.
+    #[expect(clippy::cast_possible_truncation, reason = "self.len is checked < u32::MAX immediately above")]
     pub fn push_row(&mut self, key: &str, source: SourceId, values: &[&str]) -> io::Result<RecordId> {
         if self.len >= u32::MAX as usize {
             return Err(io::Error::new(ErrorKind::InvalidInput, "record count exceeds u32::MAX - 1 (4.29B)"));
@@ -408,6 +485,10 @@ impl ExternalRecordStoreBuilder {
     }
 
     /// Flush all buffered disk columns and return a read-only zero-copy mmap'd [`ExternalRecordStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if flushing or memory-mapping any spill file fails.
     pub fn finish(mut self) -> io::Result<ExternalRecordStore> {
         // Flush any partial 64-bit word for IIN validity bitsets
         let n_words = self.len.div_ceil(64);
@@ -612,8 +693,17 @@ impl ExternalTfDict {
         Some(TfColRef::Pod { total_non_null, hashes: &self.hashes[start..end], counts: &self.counts[start..end] })
     }
 
+    /// Build a zero-copy POD term-frequency dictionary over `store` within `memory_budget_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating, reading, or memory-mapping TF spill files fails.
     #[expect(clippy::too_many_lines, reason = "external TF builder streams per-column hash partitions to disk")]
     #[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "record IDs fit in u32, radix buckets fit in usize, and saturated counts fit in u32"
+    )]
     pub fn build(
         store: &ExternalRecordStore,
         model: &ModelSpec,
@@ -814,6 +904,10 @@ impl ExternalScoredPairs {
     }
 
     /// Stream all scored pairs from disk invoking `f(pair)` in O(1) RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if opening or reading the pair stream fails, or propagates any error returned by `f`.
     pub fn for_each<F>(&self, mut f: F) -> io::Result<()>
     where
         F: FnMut(ScoredPair) -> io::Result<()>,
@@ -904,6 +998,7 @@ fn resolve_ext_field(store: &ExternalRecordStore, column: &str, normalizer: Norm
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "ExternalRecordStore row indices fit in u32 RecordId")]
 fn ext_equi_key(
     store: &ExternalRecordStore,
     fields: &[BlockingField],
@@ -1051,6 +1146,10 @@ fn ext_link_allowed(store: &ExternalRecordStore, mode: LinkMode, a: RecordId, b:
 }
 
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "ScoredPair intentionally stores match weight and probability in compact f32"
+)]
 fn score_pair_ext_thresholded(
     scorer: &CompiledScorer,
     model: &ModelSpec,
@@ -1122,6 +1221,10 @@ struct PairSink {
 }
 
 impl PairSink {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped probability * 10.0 is in [0.0, 9.99999] and fits in usize"
+    )]
     fn write_one(&mut self, sp: ScoredPair) -> io::Result<()> {
         self.writer.write_all(&encode_scored_pair(sp))?;
         self.count += 1;
@@ -1146,8 +1249,18 @@ impl PairSink {
 const WORKER_PAIR_FLUSH_BATCH: usize = 8_192;
 
 /// Execute the full billion-row external-memory Entity Resolution pipeline over a disk-backed [`ExternalRecordStore`].
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidData`] if `model` fails validation, or an I/O error if spill,
+/// external merge-sort, scoring, or clustering disk operations fail.
 #[expect(clippy::too_many_lines, reason = "external pipeline coordinates Equi, SNM, and LSH disk-spilled passes")]
 #[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "external store row indices, SNM key lengths, and f32 review threshold fit in u32/f32"
+)]
+#[expect(clippy::cast_precision_loss, reason = "skew warning percentages intentionally convert counts to f64")]
 pub fn run_external_resolution(
     store: &ExternalRecordStore,
     model: &ModelSpec,
@@ -1830,6 +1943,10 @@ pub fn run_external_resolution(
     clippy::too_many_lines,
     reason = "external clustering combines mmap Afforest WCC, refinement, and CSR emission"
 )]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "external clustering node, cluster, and CSR offset indices are bounded by u32 RecordId capacity"
+)]
 fn cluster_external(
     store: &ExternalRecordStore,
     model: &ModelSpec,
@@ -2219,6 +2336,7 @@ fn write_u32_mmap(mm: &mut MmapMut, idx: usize, val: u32) {
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "union-find node indices fit in u32 RecordId")]
 fn uf_union_mmap(mm: &mut MmapMut, mut u: usize, mut v: usize) {
     while read_u32_mmap(mm, u) as usize != u {
         let p = read_u32_mmap(mm, u) as usize;
@@ -2240,6 +2358,7 @@ fn uf_union_mmap(mm: &mut MmapMut, mut u: usize, mut v: usize) {
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "union-find node indices fit in u32 RecordId")]
 fn uf_union_slice(parent: &mut [u32], mut u: usize, mut v: usize) {
     while parent[u] as usize != u {
         let gp = parent[parent[u] as usize];
@@ -2260,10 +2379,15 @@ fn uf_union_slice(parent: &mut [u32], mut u: usize, mut v: usize) {
 
 /// Stream Golden Records one cluster at a time directly from [`ExternalRecordStore`] + [`ExternalClusterResult`]
 /// without ever allocating a full `Vec<GoldenRecord>` in RAM.
+///
+/// # Errors
+///
+/// Propagates any I/O error returned by `emit`.
 #[expect(
     clippy::implicit_hasher,
     reason = "public survivorship API takes standard HashMap<String, SurvivorshipStrategy>"
 )]
+#[expect(clippy::cast_possible_truncation, reason = "cluster count is bounded by u32 ClusterId capacity")]
 pub fn stream_golden_records<F>(
     store: &ExternalRecordStore,
     clusters: &ExternalClusterResult,
@@ -2362,7 +2486,16 @@ fn pick_ext_surviving<'a>(
 
 /// Write a full, CRC32C-verified `RMATCH01` index directly from [`ExternalRecordStore`] and
 /// [`ExternalResolutionOutput`] using `StreamingRmatchWriter` — zero giant `Vec<u8>` buffer in RAM!
+///
+/// # Errors
+///
+/// Returns an I/O error if temporary spill files or streaming `RMATCH01` output writes fail, or
+/// [`ErrorKind::InvalidData`] if metadata serialization fails.
 #[expect(clippy::too_many_lines, reason = "streaming RMATCH01 writer emits all 29 binary sections in wire order")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RMATCH01 record/cluster/column counts and radix partition indices fit in u32/usize"
+)]
 pub fn write_rmatch01_streaming(
     out_path: &Path,
     dataset: &str,
@@ -2786,6 +2919,7 @@ pub fn write_rmatch01_streaming(
     writer.finish()
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "SNM blocking key byte lengths fit in u32")]
 fn flush_snm_idx_run(dir: &Path, buf: &mut Vec<(String, u32)>, paths: &mut Vec<PathBuf>) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
@@ -2807,7 +2941,7 @@ fn flush_snm_idx_run(dir: &Path, buf: &mut Vec<(String, u32)>, paths: &mut Vec<P
 
 fn read_u64_u32_file(path: &Path) -> io::Result<Vec<(u64, u32)>> {
     let f = File::open(path)?;
-    let byte_len = f.metadata()?.len() as usize;
+    let byte_len = usize::try_from(f.metadata()?.len()).unwrap_or(0);
     let mut out = Vec::with_capacity(byte_len / 12);
     let mut r = BufReader::with_capacity(64 * 1024, f);
     let mut buf = [0u8; 12];
@@ -2826,6 +2960,7 @@ fn read_u64_u32_file(path: &Path) -> io::Result<Vec<(u64, u32)>> {
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal streaming helper updates multiple parallel section writers")]
+#[expect(clippy::cast_possible_truncation, reason = "fence stride check uses low bits of u64 key count")]
 fn emit_radix_postings(
     p_paths: &[PathBuf],
     max_block_size: usize,
@@ -2889,7 +3024,7 @@ mod tests {
         let src_map: Vec<SourceId> = table.source_names().iter().map(|s| builder.intern_source(s)).collect();
         let mut vals = vec![""; table.column_names().len()];
         for r in 0..table.len() {
-            let rid = RecordId(r as u32);
+            let rid = RecordId(u32::try_from(r).unwrap());
             for (ci, slot) in vals.iter_mut().enumerate() {
                 *slot = table.get(rid, ci);
             }
@@ -3021,7 +3156,7 @@ mod tests {
         let src_map: Vec<SourceId> = table.source_names().iter().map(|s| b.intern_source(s)).collect();
         let mut vals = vec![""; table.column_names().len()];
         for r in 0..table.len() {
-            let rid = RecordId(r as u32);
+            let rid = RecordId(u32::try_from(r).unwrap());
             for (ci, slot) in vals.iter_mut().enumerate() {
                 *slot = table.get(rid, ci);
             }
@@ -3039,5 +3174,40 @@ mod tests {
         for bad_idx in [usize::MAX, usize::MAX / 3, (usize::MAX / 3) + 1] {
             assert!(ext.tf_dict.tf_col(bad_idx).is_none());
         }
+    }
+
+    #[test]
+    fn disk_string_column_rejects_corrupted_utf8_and_bad_offsets_without_ub() {
+        let dir = TempWorkDir::create("corrupt_col", None).unwrap();
+        let blob_path = dir.path.join("bad.blob");
+        let off_path = dir.path.join("bad.off");
+
+        // Row 0: valid "ok" (0..2), Row 1: invalid UTF-8 [0xFF, 0xFE] (2..4), Row 2: inverted offsets (4..1)
+        fs::write(&blob_path, [b'o', b'k', 0xFF, 0xFE]).unwrap();
+        let mut offs = Vec::new();
+        for o in [0u64, 2, 4, 1] {
+            offs.extend_from_slice(&o.to_le_bytes());
+        }
+        fs::write(&off_path, &offs).unwrap();
+
+        let col = DiskStringColumn::open(blob_path, off_path, 3, 4).unwrap();
+        assert_eq!(col.get(0), "ok");
+        assert_eq!(col.try_get(0).unwrap(), "ok");
+
+        let utf8_err = col.try_get(1).unwrap_err();
+        assert_eq!(utf8_err.kind(), ErrorKind::InvalidData);
+        assert!(utf8_err.to_string().contains("invalid UTF-8"), "unexpected error: {utf8_err}");
+
+        let range_err = col.try_get(2).unwrap_err();
+        assert_eq!(range_err.kind(), ErrorKind::InvalidData);
+        assert!(range_err.to_string().contains("out of bounds"), "unexpected error: {range_err}");
+
+        let oob_err = col.try_get(3).unwrap_err();
+        assert_eq!(oob_err.kind(), ErrorKind::InvalidData);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = col.get(1);
+        }));
+        assert!(panicked.is_err(), "DiskStringColumn::get must panic cleanly on invalid UTF-8");
     }
 }

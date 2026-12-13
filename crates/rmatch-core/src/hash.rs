@@ -111,15 +111,15 @@ const CRC32C_POLY: u32 = 0x82f6_3b78;
 /// Precomputed slice-by-8 lookup tables for software CRC32C.
 const CRC32C_TABLES: [[u32; 256]; 8] = {
     let mut t = [[0u32; 256]; 8];
-    let mut i = 0usize;
+    let mut i = 0u32;
     while i < 256 {
-        let mut crc = i as u32;
+        let mut crc = i;
         let mut bit = 0;
         while bit < 8 {
             crc = if (crc & 1) != 0 { (crc >> 1) ^ CRC32C_POLY } else { crc >> 1 };
             bit += 1;
         }
-        t[0][i] = crc;
+        t[0][i as usize] = crc;
         i += 1;
     }
     let mut k = 1usize;
@@ -169,6 +169,10 @@ fn crc32c_sse42_update(initial_crc: u32, bytes: &[u8]) -> u32 {
         let word = u64::from_le_bytes(*chunk);
         crc = _mm_crc32_u64(crc, word);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "SSE4.2 CRC32C accumulator uses only the low 32 bits of the u64 register"
+    )]
     let mut crc32 = crc as u32;
     for &b in remainder {
         crc32 = _mm_crc32_u8(crc32, b);

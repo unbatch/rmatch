@@ -62,6 +62,23 @@ fn parse_verify_mode(v: u32) -> Result<VerifyMode, String> {
     }
 }
 
+/// Borrow the [`RmatchIndex`] behind an opaque handle after checking for NULL and alignment.
+///
+/// # Safety
+/// If `handle` is non-null and properly aligned, it must point to a valid, live
+/// [`RmatchIndexHandle`] for lifetime `'a`.
+unsafe fn handle_index_ref<'a>(handle: *const RmatchIndexHandle) -> Result<&'a RmatchIndex, String> {
+    if handle.is_null() {
+        return Err("null index handle".to_string());
+    }
+    if !handle.is_aligned() {
+        let align = std::mem::align_of::<RmatchIndexHandle>();
+        return Err(format!("misaligned index handle (required alignment: {align} bytes)"));
+    }
+    // SAFETY: `handle` is non-null, properly aligned, and caller guarantees it points to a live `RmatchIndexHandle` for `'a`.
+    Ok(unsafe { &(*handle).index })
+}
+
 /// Opaque FFI handle owning a zero-copy [`RmatchIndex`].
 #[derive(Debug)]
 pub struct RmatchIndexHandle {
@@ -179,8 +196,8 @@ pub unsafe extern "C" fn rmatch_index_open_bytes(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_close(handle: *mut RmatchIndexHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !handle.is_null() {
-            // SAFETY: `handle` is non-null and caller guarantees exclusive ownership from `Box::into_raw`.
+        if !handle.is_null() && handle.is_aligned() {
+            // SAFETY: `handle` is non-null, aligned, and caller guarantees exclusive ownership from `Box::into_raw`.
             unsafe {
                 let _ = Box::from_raw(handle);
             }
@@ -188,33 +205,33 @@ pub unsafe extern "C" fn rmatch_index_close(handle: *mut RmatchIndexHandle) {
     }));
 }
 
-/// Return the number of records in the index, or `0` if `handle` is NULL.
+/// Return the number of records in the index, or `0` if `handle` is NULL or misaligned.
 ///
 /// # Safety
 /// `handle` must either be NULL or point to a valid, live [`RmatchIndexHandle`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_record_count(handle: *const RmatchIndexHandle) -> u32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        if handle.is_null() || !handle.is_aligned() {
             return 0;
         }
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+        // SAFETY: `handle` is non-null, aligned, and caller guarantees it points to a live `RmatchIndexHandle`.
         unsafe { (*handle).index.provenance.record_count }
     }))
     .unwrap_or(0)
 }
 
-/// Return the number of resolved clusters in the index, or `0` if `handle` is NULL.
+/// Return the number of resolved clusters in the index, or `0` if `handle` is NULL or misaligned.
 ///
 /// # Safety
 /// `handle` must either be NULL or point to a valid, live [`RmatchIndexHandle`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_cluster_count(handle: *const RmatchIndexHandle) -> u32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
+        if handle.is_null() || !handle.is_aligned() {
             return 0;
         }
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+        // SAFETY: `handle` is non-null, aligned, and caller guarantees it points to a live `RmatchIndexHandle`.
         unsafe { (*handle).index.provenance.cluster_count }
     }))
     .unwrap_or(0)
@@ -228,11 +245,8 @@ pub unsafe extern "C" fn rmatch_index_cluster_count(handle: *const RmatchIndexHa
 pub unsafe extern "C" fn rmatch_index_stats_json(handle: *const RmatchIndexHandle) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         let obj = serde_json::json!({
             "provenance": idx.provenance,
             "model_name": idx.model.name,
@@ -262,8 +276,8 @@ pub unsafe extern "C" fn rmatch_index_stats_json(handle: *const RmatchIndexHandl
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_warm(handle: *const RmatchIndexHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !handle.is_null() {
-            // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+        if !handle.is_null() && handle.is_aligned() {
+            // SAFETY: `handle` is non-null, aligned, and caller guarantees it points to a live `RmatchIndexHandle`.
             unsafe { (*handle).index.warm() };
         }
     }));
@@ -276,8 +290,8 @@ pub unsafe extern "C" fn rmatch_index_warm(handle: *const RmatchIndexHandle) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rmatch_index_warm_hybrid(handle: *const RmatchIndexHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !handle.is_null() {
-            // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
+        if !handle.is_null() && handle.is_aligned() {
+            // SAFETY: `handle` is non-null, aligned, and caller guarantees it points to a live `RmatchIndexHandle`.
             unsafe { (*handle).index.warm_hybrid() };
         }
     }));
@@ -299,17 +313,14 @@ pub unsafe extern "C" fn rmatch_index_match_grouped_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         if !min_prob.is_finite() {
             return Err("min_prob must be finite".to_string());
         }
         // SAFETY: caller guarantees `query_json` is NULL or a valid NUL-terminated C string for this call.
         let raw = unsafe { read_cstr(query_json, "query_json") }?;
         let query = parse_record_json_map(raw).map_err(|e| format!("invalid query_json: {e}"))?;
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
         let resp = idx.match_record_grouped(
             &query,
             top_k.min(10_000) as usize,
@@ -396,9 +407,8 @@ pub unsafe extern "C" fn rmatch_index_match_batch_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         if !min_prob.is_finite() {
             return Err("min_prob must be finite".to_string());
         }
@@ -411,8 +421,6 @@ pub unsafe extern "C" fn rmatch_index_match_batch_json(
             let map = json_value_to_record_map(&v).map_err(|e| format!("invalid query[{i}]: {e}"))?;
             queries.push(map);
         }
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
         let k = top_k.min(10_000) as usize;
         let mp = min_prob.clamp(0.0, 1.0);
         let grouped = group_by_cluster != 0;
@@ -483,11 +491,8 @@ pub unsafe extern "C" fn rmatch_index_top_clusters_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         let clusters = idx.top_clusters((limit.min(10_000)) as usize, (min_size.max(1)) as usize);
         serde_json::to_string(&clusters).map_err(|e| e.to_string())
     }));
@@ -517,17 +522,14 @@ pub unsafe extern "C" fn rmatch_index_explain_records_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         // SAFETY: caller guarantees `left_json` is NULL or a valid NUL-terminated C string for this call.
         let ra = unsafe { read_cstr(left_json, "record_a_json") }?;
         // SAFETY: caller guarantees `right_json` is NULL or a valid NUL-terminated C string for this call.
         let rb = unsafe { read_cstr(right_json, "record_b_json") }?;
         let ma = parse_record_json_map(ra).map_err(|e| format!("invalid record_a_json: {e}"))?;
         let mb = parse_record_json_map(rb).map_err(|e| format!("invalid record_b_json: {e}"))?;
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
         let tf_refs = idx.tf_col_refs();
         let expl = explain_record_maps_tf(&idx.model, &tf_refs, "record_a", &ma, "record_b", &mb);
         serde_json::to_string(&expl).map_err(|e| e.to_string())
@@ -558,15 +560,12 @@ pub unsafe extern "C" fn rmatch_index_explain_ids_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         // SAFETY: caller guarantees `left_key` is NULL or a valid NUL-terminated C string for this call.
         let l = unsafe { read_cstr(left_key, "left_key") }?;
         // SAFETY: caller guarantees `right_key` is NULL or a valid NUL-terminated C string for this call.
         let r = unsafe { read_cstr(right_key, "right_key") }?;
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
         let lid = idx.resolve_key(l).ok_or_else(|| format!("left_key '{l}' not found"))?;
         let rid = idx.resolve_key(r).ok_or_else(|| format!("right_key '{r}' not found"))?;
         let expl = idx.explain_ids(lid, rid).ok_or("record id out of range")?;
@@ -597,13 +596,10 @@ pub unsafe extern "C" fn rmatch_index_get_entity_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         // SAFETY: caller guarantees `key_or_id` is NULL or a valid NUL-terminated C string for this call.
         let k = unsafe { read_cstr(key_or_id, "key_or_id") }?;
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
         let rid = idx.resolve_key(k).ok_or_else(|| format!("entity '{k}' not found"))?;
         let view = idx.get_entity(rid).ok_or("entity out of range")?;
         serde_json::to_string(&view).map_err(|e| e.to_string())
@@ -632,11 +628,8 @@ pub unsafe extern "C" fn rmatch_index_get_cluster_json(
 ) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        if handle.is_null() {
-            return Err("null index handle".to_string());
-        }
-        // SAFETY: `handle` is non-null and caller guarantees it points to a live `RmatchIndexHandle`.
-        let idx = unsafe { &(*handle).index };
+        // SAFETY: caller guarantees non-null aligned `handle` points to a live `RmatchIndexHandle` for this call.
+        let idx = unsafe { handle_index_ref(handle) }?;
         let view = idx.get_cluster(ClusterId(cluster_id)).ok_or_else(|| format!("cluster {cluster_id} not found"))?;
         serde_json::to_string(&view).map_err(|e| e.to_string())
     }));
@@ -911,5 +904,57 @@ mod tests {
         unsafe { rmatch_free_string(ptr::null_mut()) };
         // SAFETY: NULL is explicitly permitted for `rmatch_index_close`.
         unsafe { rmatch_index_close(ptr::null_mut()) };
+    }
+
+    #[test]
+    fn ffi_rejects_misaligned_handles_safely() {
+        type CheckFn = fn(*const RmatchIndexHandle, &CStr, &CStr, &CStr) -> *mut c_char;
+
+        assert!(std::mem::align_of::<RmatchIndexHandle>() > 1);
+        let misaligned = ptr::without_provenance::<RmatchIndexHandle>(1);
+        let misaligned_mut = ptr::without_provenance_mut::<RmatchIndexHandle>(1);
+        assert!(!misaligned.is_aligned());
+
+        // SAFETY: `rmatch_index_*` checks `is_aligned()` before dereferencing `handle`.
+        assert_eq!(unsafe { rmatch_index_record_count(misaligned) }, 0);
+        // SAFETY: `rmatch_index_*` checks `is_aligned()` before dereferencing `handle`.
+        assert_eq!(unsafe { rmatch_index_cluster_count(misaligned) }, 0);
+        // SAFETY: `rmatch_index_*` checks `is_aligned()` before dereferencing `handle`.
+        unsafe { rmatch_index_warm(misaligned) };
+        // SAFETY: `rmatch_index_*` checks `is_aligned()` before dereferencing `handle`.
+        unsafe { rmatch_index_warm_hybrid(misaligned) };
+        // SAFETY: `rmatch_index_close` checks `is_aligned()` before calling `Box::from_raw`.
+        unsafe { rmatch_index_close(misaligned_mut) };
+
+        let q = CString::new("{}").unwrap();
+        let batch = CString::new("[{}]").unwrap();
+        let key = CString::new("0").unwrap();
+
+        let checks: [(&str, CheckFn); 8] = [
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("stats", |h, _, _, _| unsafe { rmatch_index_stats_json(h) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("match_grouped", |h, q, _, _| unsafe { rmatch_index_match_grouped_json(h, q.as_ptr(), 5, 0.5, 0) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("match_batch", |h, _, b, _| unsafe { rmatch_index_match_batch_json(h, b.as_ptr(), 5, 0.5, 0) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("top_clusters", |h, _, _, _| unsafe { rmatch_index_top_clusters_json(h, 5, 1) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("explain_records", |h, q, _, _| unsafe { rmatch_index_explain_records_json(h, q.as_ptr(), q.as_ptr()) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("explain_ids", |h, _, _, k| unsafe { rmatch_index_explain_ids_json(h, k.as_ptr(), k.as_ptr()) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("get_entity", |h, _, _, k| unsafe { rmatch_index_get_entity_json(h, k.as_ptr()) }),
+            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            ("get_cluster", |h, _, _, _| unsafe { rmatch_index_get_cluster_json(h, 0) }),
+        ];
+
+        for (label, call) in checks {
+            let ptr_out = call(misaligned, &q, &batch, &key);
+            assert!(ptr_out.is_null(), "{label} must reject misaligned handle");
+            // SAFETY: each failing call records a valid thread-local NUL-terminated error message.
+            let err = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
+            assert!(err.contains("misaligned"), "{label} unexpected error: {err}");
+        }
     }
 }

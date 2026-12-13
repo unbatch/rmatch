@@ -64,6 +64,7 @@ fn build_valid_iin_bitset(col: &StringColumn) -> Vec<u64> {
     bits
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
 fn build_single_norm_col(
     table: &RecordTable,
     col_name: &str,
@@ -211,6 +212,10 @@ pub enum TfColRef<'a> {
 impl TfColRef<'_> {
     #[must_use]
     #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "term frequency ratio intentionally divides by total_non_null as f64"
+    )]
     pub fn frequency(&self, normalized_value: &str) -> Option<f64> {
         if normalized_value.is_empty() {
             return None;
@@ -250,6 +255,10 @@ pub const MIN_TF_POPULATION: u64 = 50;
 impl ColumnTf {
     #[must_use]
     #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "term frequency ratio intentionally divides by total_non_null as f64"
+    )]
     pub fn frequency(&self, normalized_value: &str) -> Option<f64> {
         if self.total_non_null < MIN_TF_POPULATION || normalized_value.is_empty() {
             return None;
@@ -309,6 +318,10 @@ impl TfTable {
     /// Prunes singletons (`count <= 1`) because unseen keys default to count `1` on lookup,
     /// reducing `TfDictSection` size by 80–95% on high-cardinality columns.
     #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "TfDictSection header stores comparison and entry counts as u32"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&1u32.to_le_bytes()); // version
@@ -328,6 +341,11 @@ impl TfTable {
     }
 
     /// Decode from `RMATCH01`'s `TfDictSection`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if the binary header or payload is truncated,
+    /// has an unsupported version, or declares counts that exceed the payload length.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, format!("TfDictSection: {msg}"));
         let (ver_bytes, rest) = bytes.split_first_chunk::<4>().ok_or_else(|| bad("truncated header"))?;
@@ -433,6 +451,10 @@ pub struct MatchExplanation {
 
 impl MatchExplanation {
     /// Serialize this Waterfall explanation to pretty JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if JSON serialization fails.
     pub fn to_json_pretty(&self) -> io::Result<String> {
         serde_json::to_string_pretty(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
@@ -817,6 +839,10 @@ impl CompiledScorer {
     /// Score a pair in the hot loop with TF-safe early-exit pruning, skipping `powf()` when `weight < review_log2_odds`.
     #[must_use]
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ScoredPair intentionally stores match weight and probability in compact f32"
+    )]
     pub fn score_pair_thresholded(
         &self,
         model: &ModelSpec,
@@ -877,6 +903,10 @@ impl CompiledScorer {
     /// Score a pair unconditionally (returning `ScoredPair` even below `review_threshold`).
     #[must_use]
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ScoredPair intentionally stores match weight and probability in compact f32"
+    )]
     pub fn score_pair(
         &self,
         model: &ModelSpec,
@@ -923,6 +953,10 @@ impl CompiledScorer {
 
 /// Fast batch pair scoring returning `(weight, probability, vetoed)` without allocating Waterfall strings.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "ScoredPair intentionally stores match weight and probability in compact f32"
+)]
 pub fn score_pair_fast(
     model: &ModelSpec,
     norm_cols: &NormalizedColumns,
@@ -1087,6 +1121,24 @@ pub fn explain_pair_slices_ext(
 
 /// Parse a JSON object string into a `HashMap<String, String>`, coercing numbers, booleans,
 /// and nulls (`""`) cleanly instead of rejecting non-string JSON scalar fields.
+///
+/// # Errors
+///
+/// Returns an error string if `raw` is not valid JSON or its top-level value is not a JSON object.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), String> {
+/// use rmatch_core::scoring::parse_record_json_map;
+///
+/// let rec = parse_record_json_map(r#"{"name":"Nurlan","phone":77015551234,"iin":null}"#)?;
+/// assert_eq!(rec.get("name").map(String::as_str), Some("Nurlan"));
+/// assert_eq!(rec.get("phone").map(String::as_str), Some("77015551234"));
+/// assert_eq!(rec.get("iin").map(String::as_str), Some(""));
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_record_json_map(raw: &str) -> Result<HashMap<String, String>, String> {
     let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     json_value_to_record_map(&val)
@@ -1094,6 +1146,10 @@ pub fn parse_record_json_map(raw: &str) -> Result<HashMap<String, String>, Strin
 
 /// Convert a [`serde_json::Value`] JSON object into a `HashMap<String, String>`,
 /// coercing nulls to `""` and numbers/booleans via `to_string()`.
+///
+/// # Errors
+///
+/// Returns an error string if `val` is not a JSON object.
 pub fn json_value_to_record_map(val: &serde_json::Value) -> Result<HashMap<String, String>, String> {
     let obj = val.as_object().ok_or_else(|| "expected JSON object".to_string())?;
     let mut map = HashMap::with_capacity(obj.len());
@@ -1236,6 +1292,11 @@ pub struct TrainReport {
 
 /// Estimate Fellegi-Sunter `u` probabilities via random pair sampling and `m` probabilities + `lambda`
 /// via Multi-Pass Expectation-Maximization conditioned on each blocking rule.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] if `base_model` fails validation, or an I/O error if
+/// disk-spilled blocking fails during training.
 pub fn train_em(table: &RecordTable, base_model: &ModelSpec, cfg: &EmConfig) -> io::Result<TrainReport> {
     base_model.validate()?;
     if table.len() < 2 {
@@ -1252,9 +1313,19 @@ pub fn train_em(table: &RecordTable, base_model: &ModelSpec, cfg: &EmConfig) -> 
 }
 
 /// Same as [`train_em`], reusing pre-normalized comparison columns to avoid normalizing large tables twice.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] if `base_model` fails validation, or an I/O error if
+/// disk-spilled blocking fails during training.
 #[expect(
     clippy::too_many_lines,
     reason = "multi-pass EM coordinates u-sampling, per-pass E/M updates, and calibration"
+)]
+#[expect(clippy::cast_possible_truncation, reason = "EM level indices and bounded candidate counts fit in u8/u32")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "EM expectations, F1 calibration, and probability ratios intentionally use f64"
 )]
 pub fn train_em_with_norm(
     table: &RecordTable,
@@ -1699,6 +1770,10 @@ fn build_column_tf(col: &StringColumn) -> ColumnTf {
     clippy::too_many_lines,
     reason = "parallel and serial u-probability random pair sampling share one entry point"
 )]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "PRNG sampling indices and RecordTable row indices are bounded by table.len() <= u32::MAX"
+)]
 fn sample_u_probabilities(
     table: &RecordTable,
     model: &ModelSpec,
@@ -2035,14 +2110,14 @@ mod tests {
         for i in 0..kz_table.len() {
             for j in (i + 1)..kz_table.len().min(i + 6) {
                 if truth[i] == truth[j] && labeled.len() < 20 {
-                    labeled.push((RecordId(i as u32), RecordId(j as u32), true));
+                    labeled.push((RecordId(u32::try_from(i).unwrap()), RecordId(u32::try_from(j).unwrap()), true));
                 }
             }
         }
         for i in 0..20 {
             let j = (i + 50) % kz_table.len();
             if truth[i] != truth[j] {
-                labeled.push((RecordId(i as u32), RecordId(j as u32), false));
+                labeled.push((RecordId(u32::try_from(i).unwrap()), RecordId(u32::try_from(j).unwrap()), false));
             }
         }
         let report = train_em_with_norm(

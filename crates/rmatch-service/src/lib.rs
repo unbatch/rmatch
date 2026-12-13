@@ -50,6 +50,11 @@ impl WarmMode {
         }
     }
 
+    /// Parse a warm mode name (`"hybrid"`, `"full"`, `"none"`, or `"off"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `s` is not one of the supported warm mode names.
     pub fn parse_str(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "hybrid" => Ok(Self::Hybrid),
@@ -147,18 +152,32 @@ impl Default for ServiceConfig {
 
 impl ServiceConfig {
     /// Parse a `rmatchd.toml` configuration string (rejecting unknown fields).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if `raw` is not valid TOML or contains unknown fields.
     pub fn from_toml_str(raw: &str) -> io::Result<Self> {
         toml::from_str(raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid rmatchd.toml: {e}")))
     }
 
     /// Parse a `rmatchd.toml` configuration file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `path` cannot be read, or [`io::ErrorKind::InvalidData`] if the file
+    /// is not valid `rmatchd.toml`.
     pub fn from_toml_path(path: &Path) -> io::Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         Self::from_toml_str(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {}: {e}", path.display())))
     }
 
+    /// Return the configured index verification mode.
+    ///
+    /// # Errors
+    ///
+    /// This method currently never returns an error; `io::Result` is preserved for API compatibility.
     pub const fn parsed_verify_mode(&self) -> io::Result<VerifyMode> {
         Ok(self.verify_mode)
     }
@@ -166,6 +185,11 @@ impl ServiceConfig {
 
 /// Validate that binding `addr` without an `api_key` is only permitted on loopback interfaces
 /// unless `allow_unauthenticated` is explicitly enabled.
+///
+/// # Errors
+///
+/// Returns an error message when `addr` is non-loopback and both `has_api_key` and
+/// `allow_unauthenticated` are `false`.
 pub fn check_bind_auth_policy(addr: SocketAddr, has_api_key: bool, allow_unauthenticated: bool) -> Result<(), String> {
     if !has_api_key && !allow_unauthenticated && !addr.ip().is_loopback() {
         return Err(format!(
@@ -318,9 +342,17 @@ impl ServiceMetrics {
         }
         let inf_cnt = self.match_latency_buckets[7].load(Ordering::Relaxed);
         let _ = writeln!(s, "rmatch_match_duration_seconds_bucket{{le=\"+Inf\"}} {inf_cnt}");
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Prometheus cumulative latency seconds counter is intentionally formatted as f64"
+        )]
         let sum_sec = self.match_latency_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let _ = writeln!(s, "rmatch_match_duration_seconds_sum {sum_sec:.6}");
         let _ = writeln!(s, "rmatch_match_duration_seconds_count {}", self.match_latency_count.load(Ordering::Relaxed));
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Prometheus cumulative batch latency seconds counter is intentionally formatted as f64"
+        )]
         let batch_sum_sec = self.match_batch_latency_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let _ = writeln!(s, "# HELP rmatch_match_batch_duration_seconds_sum Cumulative latency of /v1/match/batch.");
         let _ = writeln!(s, "# TYPE rmatch_match_batch_duration_seconds_sum counter");
@@ -714,6 +746,10 @@ pub fn build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) 
 }
 
 /// Fallible counterpart to [`build_router_with_options`] that propagates OS worker-pool spawn errors.
+///
+/// # Errors
+///
+/// Returns an I/O error if spawning the batch worker pool threads fails.
 pub fn try_build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) -> io::Result<Router> {
     let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let default_permits = cpus.saturating_mul(2).clamp(4, 64);
@@ -1044,7 +1080,7 @@ async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<Matc
         };
 
     let elapsed = t0.elapsed();
-    st.metrics.observe_batch_latency(elapsed.as_micros() as u64);
+    st.metrics.observe_batch_latency(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
     let latency_ms = elapsed.as_secs_f64() * 1000.0;
     (StatusCode::OK, Json(MatchBatchApiResponse { latency_ms, count, results })).into_response()
 }
@@ -1931,8 +1967,9 @@ mod tests {
             }))
             .unwrap();
         let mut batch_recs = Vec::with_capacity(20);
-        for i in 0..20 {
-            batch_recs.push(table.row_map(rmatch_core::storage::RecordId((i % table.len()) as u32)));
+        for i in 0..20usize {
+            let rid = u32::try_from(i % table.len()).unwrap();
+            batch_recs.push(table.row_map(rmatch_core::storage::RecordId(rid)));
         }
         let batch_out = pool.execute_batch(&idx, batch_recs, 3, 0.5, false).expect("pool must survive prior panic");
         assert_eq!(batch_out.len(), 20);
@@ -2074,8 +2111,9 @@ mod tests {
         // BatchWorkerPool::new(1) stays inline with zero idle OS threads and still serves >=16 record batches
         let single_pool = BatchWorkerPool::new(1).unwrap();
         assert_eq!(single_pool.workers.len(), 0);
-        let batch_records: Vec<_> =
-            (0..20).map(|i| table.row_map(rmatch_core::storage::RecordId((i % table.len()) as u32))).collect();
+        let batch_records: Vec<_> = (0..20usize)
+            .map(|i| table.row_map(rmatch_core::storage::RecordId(u32::try_from(i % table.len()).unwrap())))
+            .collect();
         assert_eq!(single_pool.execute_batch(&idx, batch_records, 3, 0.5, false).unwrap().len(), 20);
 
         // ServiceConfig rejects unknown fields and parses typed verify_mode (including "trusted" alias)

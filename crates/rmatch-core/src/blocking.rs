@@ -104,6 +104,7 @@ pub fn strip_stop_tokens<'a>(s: &'a str, stop_tokens: &[String]) -> Cow<'a, str>
     Cow::Owned(out)
 }
 
+#[expect(clippy::cast_precision_loss, reason = "skew warning percentage intentionally uses f64")]
 fn record_skew_warning(stats: &mut BlockingStats, pass: &PassBlockStats, n: usize) {
     if n >= 20 && pass.records_dropped_skew > 0 {
         let pct = (pass.records_dropped_skew as f64 * 100.0) / n as f64;
@@ -144,6 +145,7 @@ pub fn equi_key_from_values(fields: &[BlockingField], values: &[&str]) -> Option
 
 /// Compute band hashes for a single normalized text under a `MinHashLsh` rule.
 #[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "MinHash band index is mixed into u64 seed via low 32 bits")]
 pub fn minhash_band_hashes(text: &str, num_hashes: usize, bands: usize, shingle_k: usize) -> Vec<u64> {
     if text.is_empty() || num_hashes == 0 || bands == 0 {
         return Vec::new();
@@ -260,6 +262,7 @@ fn resolve_field_source<'a>(
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row index fits in u32 RecordId")]
 fn equi_key_from_sources(
     fields: &[BlockingField],
     sources: &[FieldSource<'_>],
@@ -314,6 +317,10 @@ fn equi_key_from_sources(
 
 /// Generate deduplicated candidate pairs `(a, b)` with `a < b` across all blocking rules,
 /// invoking `emit(a, b)` for each unique pair.
+///
+/// # Errors
+///
+/// Returns an I/O error if disk-spilled blocking or external merge-sort fails.
 pub fn generate_candidate_pairs<F>(
     table: &RecordTable,
     rules: &[BlockingRule],
@@ -327,6 +334,10 @@ where
 }
 
 /// Same as [`generate_candidate_pairs`], reusing pre-normalized columns when `(column, normalizer)` matches.
+///
+/// # Errors
+///
+/// Returns an I/O error if disk-spilled blocking or external merge-sort fails.
 pub fn generate_candidate_pairs_with_norm<F>(
     table: &RecordTable,
     rules: &[BlockingRule],
@@ -405,6 +416,10 @@ where
 /// Uses 64-bucket radix hash-partitioning and work-stealing across CPU cores on native targets
 /// when `n >= 8_192` and in-memory budget allows, or multi-threaded bounded-RAM spilled partition
 /// scoring under tight `--memory-budget-mb` / `--force-spill`, and clean streaming fallback on `wasm32`.
+///
+/// # Errors
+///
+/// Returns an I/O error if disk-spilled blocking or external merge-sort fails.
 pub fn score_candidate_pairs_parallel(
     table: &RecordTable,
     model: &ModelSpec,
@@ -448,6 +463,10 @@ pub fn score_candidate_pairs_parallel(
 /// For `Equi` rules, emits 1 key per non-empty record; for `MinHashLsh`, emits `bands` keys per record;
 /// for `SortedNeighborhood`, emits 4-char prefix equi-keys as a fast online fallback.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "blocking pass count fits in u16 and RecordTable row indices fit in u32 RecordId"
+)]
 pub fn extract_index_blocking_postings(table: &RecordTable, rules: &[BlockingRule]) -> Vec<(u16, Vec<(u64, u32)>)> {
     let n = table.len();
     let mut result = Vec::with_capacity(rules.len());
@@ -573,6 +592,7 @@ fn already_emitted(prior_sigs: &[PassSignature], a: RecordId, b: RecordId) -> bo
     target_family = "wasm",
     expect(clippy::unnecessary_wraps, reason = "disk-spilling I/O errors only occur on non-wasm targets")
 )]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
 fn run_equi_pass<F>(
     table: &RecordTable,
     name: &str,
@@ -705,6 +725,7 @@ fn emit_sorted_block_entries<F>(
     target_family = "wasm",
     expect(clippy::unnecessary_wraps, reason = "disk-spilling I/O errors only occur on non-wasm targets")
 )]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices and SNM ranks fit in u32")]
 fn run_snm_pass<F>(
     table: &RecordTable,
     name: &str,
@@ -845,6 +866,7 @@ const MAX_SNM_MERGE_FANIN: usize = 128;
 #[cfg(not(target_family = "wasm"))]
 #[expect(clippy::too_many_lines, reason = "external k-way merge-sort keeps run generation and merge loop cohesive")]
 #[expect(clippy::too_many_arguments, reason = "internal pass helper passes precomputed blocking context")]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices, SNM key lengths, and ranks fit in u32")]
 fn run_snm_pass_external<F>(
     table: &RecordTable,
     name: &str,
@@ -1050,6 +1072,7 @@ pub(crate) fn reduce_snm_runs(
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(clippy::cast_possible_truncation, reason = "SNM blocking key byte lengths fit in u32")]
 pub(crate) fn merge_snm_run_files(inputs: &[PathBuf], out_path: &std::path::Path) -> io::Result<()> {
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(inputs.len());
     let mut heap: BinaryHeap<Reverse<(String, u32, usize)>> = BinaryHeap::with_capacity(inputs.len());
@@ -1078,6 +1101,7 @@ pub(crate) fn merge_snm_run_files(inputs: &[PathBuf], out_path: &std::path::Path
     target_family = "wasm",
     expect(clippy::unnecessary_wraps, reason = "disk-spilling I/O errors only occur on non-wasm targets")
 )]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
 fn run_lsh_pass<F>(
     table: &RecordTable,
     name: &str,
@@ -1332,6 +1356,7 @@ impl SpillPartitions {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "power-of-two partition mask uses only the low hash bits")]
     pub(crate) fn push(&mut self, key_hash: u64, rec_id: u32) -> io::Result<()> {
         let part = (key_hash as usize) & (self.writers.len() - 1);
         let mut buf = [0u8; 12];
@@ -1340,6 +1365,7 @@ impl SpillPartitions {
         self.writers[part].write_all(&buf)
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "power-of-two sub-partition mask uses only low hash bits")]
     pub(crate) fn flush_all(&mut self) -> io::Result<()> {
         for w in &mut self.writers {
             w.flush()?;
@@ -1396,7 +1422,7 @@ impl SpillPartitions {
     pub(crate) fn read_partition(&self, part: usize) -> io::Result<Vec<(u64, u32)>> {
         let path = if self.fine_paths.is_empty() { &self.coarse_paths[part] } else { &self.fine_paths[part] };
         let file = File::open(path)?;
-        let byte_len = file.metadata()?.len() as usize;
+        let byte_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
         let mut out = Vec::with_capacity(byte_len / 12);
         let mut r = BufReader::with_capacity(64 * 1024, file);
         let mut buf = [0u8; 12];
@@ -1461,6 +1487,7 @@ struct BucketScoreOut {
 #[cfg(not(target_family = "wasm"))]
 #[expect(clippy::too_many_lines, reason = "spilled parallel scorer dispatches Equi, SNM, and LSH passes in one loop")]
 #[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices and SNM ranks fit in u32")]
 fn score_candidate_pairs_spilled_parallel(
     table: &RecordTable,
     model: &ModelSpec,
@@ -1907,6 +1934,7 @@ fn score_candidate_pairs_parallel_impl(
     reason = "internal parallel pass helper takes precomputed scorer and blocking inputs"
 )]
 #[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
 fn run_equi_pass_parallel_score(
     table: &RecordTable,
     model: &ModelSpec,
@@ -2076,6 +2104,7 @@ fn run_equi_pass_parallel_score(
     clippy::too_many_arguments,
     reason = "internal parallel pass helper takes precomputed scorer and blocking inputs"
 )]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices and SNM ranks fit in u32")]
 fn run_snm_pass_parallel_score(
     table: &RecordTable,
     model: &ModelSpec,
@@ -2236,6 +2265,7 @@ fn run_snm_pass_parallel_score(
     reason = "internal parallel pass helper takes LSH parameters and precomputed scorer"
 )]
 #[expect(clippy::many_single_char_names, reason = "short index variables match standard algorithm notation")]
+#[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
 fn run_lsh_pass_parallel_score(
     table: &RecordTable,
     model: &ModelSpec,
@@ -2510,7 +2540,7 @@ mod tests {
         assert!(seen.contains(&(RecordId(0), RecordId(1))));
         assert!(seen.contains(&(RecordId(0), RecordId(2))));
         assert!(seen.contains(&(RecordId(3), RecordId(4))));
-        assert_eq!(stats.total_pairs_emitted as usize, seen.len());
+        assert_eq!(stats.total_pairs_emitted, seen.len() as u64);
     }
 
     #[test]
@@ -2621,6 +2651,7 @@ mod tests {
         let norm_cols = NormalizedColumns::build(&table, &model);
         let tf_table = TfTable::build(&norm_cols, &model);
         let cfg = BlockingConfig::default();
+        #[expect(clippy::cast_possible_truncation, reason = "test review threshold in [0, 1] maps to f32")]
         let review_f32 = model.review_threshold as f32;
 
         let mut serial_pairs = Vec::new();
@@ -2740,7 +2771,7 @@ mod tests {
             let mut w = BufWriter::new(File::create(&rp).unwrap());
             for (k, id) in &entries {
                 let kb = k.as_bytes();
-                w.write_all(&(kb.len() as u32).to_le_bytes()).unwrap();
+                w.write_all(&u32::try_from(kb.len()).unwrap().to_le_bytes()).unwrap();
                 w.write_all(kb).unwrap();
                 w.write_all(&id.to_le_bytes()).unwrap();
             }

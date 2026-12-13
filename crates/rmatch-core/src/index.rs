@@ -213,6 +213,10 @@ pub struct IndexMetadata {
 
 /// Compute 10-bin probability histogram and veto count from batch scored pairs.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped probability * 10.0 is in [0.0, 9.99999] and fits in usize"
+)]
 pub fn compute_score_histogram(scored_pairs: &[ScoredPair]) -> ([u64; 10], u64) {
     let mut hist = [0u64; 10];
     let mut veto_count = 0u64;
@@ -382,6 +386,10 @@ impl RmatchIndex {
     #[must_use]
     #[expect(clippy::too_many_arguments, reason = "public builder accepts precomputed resolution artifacts")]
     #[expect(clippy::too_many_lines, reason = "index builder packs all RMATCH01 sections sequentially")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "RMATCH01 record/cluster/column counts and block offsets fit in u32/usize"
+    )]
     pub fn build_with_parts(
         dataset: &str,
         table: &RecordTable,
@@ -581,6 +589,10 @@ impl RmatchIndex {
     }
 
     /// Serialize this index to an `RMATCH01` byte vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if metadata serialization fails or an I/O error if writing fails.
     pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         self.write_to_writer(&mut out)?;
@@ -588,6 +600,11 @@ impl RmatchIndex {
     }
 
     /// Write this index atomically to `path` via a unique sibling `.tmp` file + rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating, syncing, or atomically renaming the index file fails, or
+    /// [`ErrorKind::InvalidData`] if metadata serialization fails.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_to_path(&self, path: &Path) -> io::Result<u64> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -626,6 +643,10 @@ impl RmatchIndex {
     }
 
     #[expect(clippy::too_many_lines, reason = "serializer writes RMATCH01 header, section directory, and payloads")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "RMATCH01 header counts and section alignment padding fit in u32/usize"
+    )]
     fn write_to_writer<W: Write>(&self, w: &mut W) -> io::Result<u64> {
         let model_payload = ModelSectionPayload {
             model: self.model.clone(),
@@ -742,6 +763,11 @@ impl RmatchIndex {
     }
 
     /// Open an `RMATCH01` file via zero-copy `mmap` (`< 1 ms` open).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `path` cannot be opened or mapped, or [`ErrorKind::InvalidData`] if
+    /// the file fails `RMATCH01` format or checksum verification.
     #[cfg(feature = "mmap")]
     pub fn open(path: &Path, verify: VerifyMode) -> io::Result<Self> {
         let file = File::open(path)?;
@@ -751,11 +777,21 @@ impl RmatchIndex {
     }
 
     /// Open an `RMATCH01` index from an in-memory byte slice (used by WASM, FFI bytes, and tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if `bytes` is not a valid `RMATCH01` payload or fails
+    /// the requested [`VerifyMode`].
     pub fn open_bytes(bytes: &[u8], verify: VerifyMode) -> io::Result<Self> {
         Self::open_backing(&Backing::Slice(bytes), verify)
     }
 
     /// Open an `RMATCH01` index zero-copy from a shared `Arc<[u8]>` buffer (zero heap section copies).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if `buf` is not a valid `RMATCH01` payload or fails
+    /// the requested [`VerifyMode`].
     pub fn open_shared(buf: Arc<[u8]>, verify: VerifyMode) -> io::Result<Self> {
         Self::open_backing(&Backing::Shared(buf), verify)
     }
@@ -1073,7 +1109,7 @@ impl RmatchIndex {
             validate_offsets_u64(&cold_off, cold_blob.len() as u64, "cold_off")?;
             validate_offsets_u64(&block_posting_off, block_posting_recs.len() as u64, "block_posting_off")?;
             validate_offsets_u64(&snm_key_off, snm_key_blob.len() as u64, "snm_key_off")?;
-            validate_offsets_u32(&cluster_off, n as u32, "cluster_off")?;
+            validate_offsets_u32(&cluster_off, record_count, "cluster_off")?;
             if cluster_off[c] as usize != n {
                 return Err(bad("cluster_off final offset != record_count"));
             }
@@ -1205,6 +1241,7 @@ impl RmatchIndex {
 
     #[must_use]
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "mapped key_blob offsets fit within addressable usize")]
     pub fn record_key(&self, rec: RecordId) -> &str {
         let i = rec.as_usize();
         let s = self.key_off[i] as usize;
@@ -1280,6 +1317,7 @@ impl RmatchIndex {
 
     /// Probe `BlockingIndex` for pass `pass_idx` and key `hash` using the 4 KiB page-fence table (`<= 1` I/O page).
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "mapped blocking index offsets fit within addressable usize")]
     pub fn probe_blocking_pass(&self, pass_idx: usize, key_hash: u64) -> &[u32] {
         let Some(base) = pass_idx.checked_mul(2) else {
             return &[];
@@ -1328,6 +1366,7 @@ impl RmatchIndex {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "mapped SNM key blob offsets fit within addressable usize")]
     fn snm_key(&self, entry_idx: usize) -> &str {
         let s = self.snm_key_off[entry_idx] as usize;
         let e = self.snm_key_off[entry_idx + 1] as usize;
@@ -1336,6 +1375,7 @@ impl RmatchIndex {
 
     /// Probe a `SortedNeighborhood` pass using binary search over sorted normalized keys (`±window`).
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "mapped SNM pass range offsets fit within addressable usize")]
     pub fn probe_snm_pass(&self, pass_idx: usize, normalized_query: &str, window: usize) -> &[u32] {
         if normalized_query.is_empty() {
             return &[];
@@ -1435,6 +1475,7 @@ impl RmatchIndex {
 
     /// List clusters ordered by descending member count (for Explorer UI and HTML reports) in `O(C log k)`.
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "cluster count is bounded by u32 ClusterId capacity")]
     pub fn top_clusters(&self, limit: usize, min_size: usize) -> Vec<ClusterView> {
         if limit == 0 {
             return Vec::new();
@@ -1741,6 +1782,7 @@ pub(crate) fn pack_pod_tf_table(tf_table: &TfTable) -> (Vec<u64>, Vec<u64>, Vec<
     (meta, hashes, counts)
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "comparison count fits in u32 TF section header")]
 pub(crate) fn encode_empty_legacy_tf_header(tf_col_meta: &[u64], n_comp: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + n_comp * 12);
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -1784,6 +1826,7 @@ impl Drop for StreamingRmatchWriter {
 
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 impl StreamingRmatchWriter {
+    #[expect(clippy::cast_possible_truncation, reason = "header padding and section directory sizes fit in usize")]
     pub(crate) fn create(
         final_path: &Path,
         dataset: &str,
@@ -1834,11 +1877,13 @@ impl StreamingRmatchWriter {
         })
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "POD element size is at most a few bytes")]
     pub(crate) fn write_slice<T: Pod>(&mut self, kind: SectionKind, slice: &[T]) -> io::Result<()> {
         let bytes = as_bytes(slice);
         self.write_reader(kind, std::mem::size_of::<T>() as u32, slice.len() as u64, &mut &*bytes)
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "64-byte section alignment padding is at most 63 bytes")]
     pub(crate) fn write_reader<R: Read>(
         &mut self,
         kind: SectionKind,
@@ -1879,6 +1924,7 @@ impl StreamingRmatchWriter {
     }
 
     /// Write a section by streaming arbitrary chunks via a callback `f(&mut crc_writer)`.
+    #[expect(clippy::cast_possible_truncation, reason = "64-byte section alignment padding is at most 63 bytes")]
     pub(crate) fn write_streamed<F>(&mut self, kind: SectionKind, elem_size: u32, elem_len: u64, f: F) -> io::Result<()>
     where
         F: FnOnce(&mut CrcStreamWriter<'_>) -> io::Result<()>,
@@ -1907,6 +1953,7 @@ impl StreamingRmatchWriter {
         Ok(())
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "header counts and alignment padding fit in u32/usize")]
     pub(crate) fn finish(mut self) -> io::Result<u64> {
         if self.entries.len() != self.expected_sections {
             return Err(io::Error::new(
@@ -2002,6 +2049,7 @@ struct PendingSec<'a> {
 }
 
 impl<'a> PendingSec<'a> {
+    #[expect(clippy::cast_possible_truncation, reason = "POD element size is at most a few bytes")]
     fn from_slice<T: Pod>(kind: SectionKind, slice: &'a [T]) -> Self {
         Self { kind, elem_size: std::mem::size_of::<T>() as u32, elem_len: slice.len() as u64, bytes: as_bytes(slice) }
     }
@@ -2270,13 +2318,14 @@ mod tests {
         // Locate RecordToCluster (kind == 20) section offset from directory and corrupt its cluster_id to 999
         let section_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
         let dataset_len = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
-        let header_end = align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8) as usize;
+        let header_end = usize::try_from(align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8)).unwrap();
         let mut r2c_offset = None;
         for i in 0..section_count {
             let off = header_end + i * DIR_ENTRY_BYTES;
             let kind = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
             if kind == SectionKind::RecordToCluster as u32 {
-                r2c_offset = Some(u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize);
+                r2c_offset =
+                    Some(usize::try_from(u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap())).unwrap());
                 break;
             }
         }
@@ -2393,7 +2442,7 @@ mod tests {
         ];
 
         let ds = idx.provenance.dataset.as_bytes();
-        let header_end = align_up((HEADER_FIXED_BYTES + ds.len()) as u64, 8) as usize;
+        let header_end = usize::try_from(align_up((HEADER_FIXED_BYTES + ds.len()) as u64, 8)).unwrap();
         let dir_end = header_end + legacy_secs.len() * DIR_ENTRY_BYTES;
         let mut cursor = align_up((dir_end + 8) as u64, SECTION_ALIGN);
         let mut entries = Vec::with_capacity(legacy_secs.len());
@@ -2416,8 +2465,8 @@ mod tests {
         legacy_buf.extend_from_slice(&idx.provenance.record_count.to_le_bytes());
         legacy_buf.extend_from_slice(&idx.provenance.cluster_count.to_le_bytes());
         legacy_buf.extend_from_slice(&idx.provenance.created_at.to_le_bytes());
-        legacy_buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        legacy_buf.extend_from_slice(&(ds.len() as u32).to_le_bytes());
+        legacy_buf.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_le_bytes());
+        legacy_buf.extend_from_slice(&u32::try_from(ds.len()).unwrap().to_le_bytes());
         legacy_buf.extend_from_slice(ds);
         legacy_buf.resize(header_end, 0);
         for e in &entries {
@@ -2431,10 +2480,10 @@ mod tests {
         let hdr_crc = u64::from(crc32c(&legacy_buf));
         legacy_buf.extend_from_slice(&hdr_crc.to_le_bytes());
         for (sec, e) in legacy_secs.iter().zip(&entries) {
-            legacy_buf.resize(e.offset as usize, 0);
+            legacy_buf.resize(usize::try_from(e.offset).unwrap(), 0);
             legacy_buf.extend_from_slice(sec.bytes);
         }
-        legacy_buf.resize(cursor as usize, 0);
+        legacy_buf.resize(usize::try_from(cursor).unwrap(), 0);
 
         let legacy_opened = RmatchIndex::open_bytes(&legacy_buf, VerifyMode::Full).expect("open legacy RMATCH01");
         assert!(legacy_opened.tf_col_meta.is_empty());
@@ -2518,13 +2567,14 @@ mod tests {
         let mut bytes = idx.to_bytes().unwrap();
         let section_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
         let dataset_len = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
-        let header_end = align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8) as usize;
+        let header_end = usize::try_from(align_up((HEADER_FIXED_BYTES + dataset_len) as u64, 8)).unwrap();
         let mut coff_offset = None;
         for i in 0..section_count {
             let off = header_end + i * DIR_ENTRY_BYTES;
             let kind = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
             if kind == SectionKind::ClusterOff as u32 {
-                coff_offset = Some(u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize);
+                coff_offset =
+                    Some(usize::try_from(u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap())).unwrap());
                 break;
             }
         }

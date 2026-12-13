@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rmatch-py"
-version = "0.1.0"
+version = "0.1.1"
 description = "High-performance Rust Entity Resolution engine with zero-copy Arrow interop for PyArrow, Polars, and DuckDB"
 readme = "README.md"
 license = { text = "Apache-2.0" }

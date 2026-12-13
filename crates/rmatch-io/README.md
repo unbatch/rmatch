@@ -6,7 +6,7 @@ Streaming columnar ingest and export for `rmatch-core`: multi-file/glob Apache P
 
 ```toml
 [dependencies]
-rmatch-io = "0.1.0"
+rmatch-io = "0.1.1"
 ```
 
 ## Capabilities

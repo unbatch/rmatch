@@ -5,13 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
 ### Added
 - **Rich `RGRAPH01` metadata & indexes (`rmatch-core`)**:
   - Native `MetadataJson` (section 28), `NodeHotScores` (section 32), and compressed Roaring/bitpacked `LabelIndex` (section 35) verified directly by `rgraph inspect --verify`, plus the [Graph Export & `rgraph`](docs/graph-export-and-rgraph.md) guide.
 - **FFI, Go, WASM, Python & MCP parity (`rmatch-ffi`, `bindings/go`, `rmatch-wasm`, `rmatch-py`, `rmatch-service`)**:
   - Added Tier B parity across C-ABI / Go / WASM (`warm`, `warm_hybrid`, `match_grouped`, lossless IEEE-754 `match_grouped_bits`/`match_batch_bits`, `top_clusters`, `explain_records`, domain presets, and `top_k == 0` support), `rmatch_match_batch` MCP tool (7 tools total), `rmatch-mcp` `--warm-hybrid`/`--warm`/`--no-warm`, and `Model.from_toml_str` / `Index.explain_records` in Python.
+- **Safe spill-column access & executable doctests (`rmatch-core`)**:
+  - Added `DiskStringColumn::try_get()` returning `io::Result<&str>`, `# Panics` documentation on `StringColumn::get()`, and runnable rustdoc examples across `rmatch-core` using `?` error propagation.
 
 ### Fixed & Hardened
+- **Soundness, FFI & Strict Lint Hardening (`rmatch-core`, `rmatch-ffi`, `rmatch-service`, workspace)**:
+  - Fixed `Region<T>` soundness and checked binary bounds across `RMATCH01` / `RGRAPH01` / `TfTable`, added Miri CI coverage, and replaced `unsafe { std::str::from_utf8_unchecked(...) }` over mmap'd spill files in `DiskStringColumn::get()` with checked `std::str::from_utf8` and offset validation (eliminating UB on corrupted spill files).
+  - Added `handle.is_aligned()` validation alongside `handle.is_null()` across all `rmatch-ffi` C-ABI exports with unit-test coverage.
+  - Replaced narrowing `elapsed.as_micros() as u64` in `rmatch-service` with saturating `u64::try_from(...).unwrap_or(u64::MAX)`, and widened `civil_iso_from_days` in `rmatch-io` to overflow-safe `i64`.
+  - Elevated workspace and `rmatch-py` Clippy lints (`correctness`, `suspicious`, `unwrap_used`, `expect_used`, `panic`, `undocumented_unsafe_blocks`, `allow_attributes` set to `deny`) and replaced global `cast_possible_truncation` / `cast_precision_loss` / `missing_errors_doc` allows with `# Errors` docs and narrow reasoned `#[expect(...)]` annotations.
 - **Engine & Format Parity (`rmatch-core`)**:
   - `INCOMPAT_FLAG_POD_TF` header bit gating zero-copy POD TF sections (`41`–`43`) so legacy readers fail closed; `wasm32`-safe checked header/section offset arithmetic; Windows atomic-rename & temp-handle drop-order fixes; `StreamingRmatchWriter` `Drop` cleanup on error.
   - Sparse `O(k + |E|)` refinement for >256-node components (`anti_chaining`), `O(k)` `ConflictKeyGroups` for transitive `cannot-link`, single-pass external MinHash LSH hash table on disk, stratified weighted `LinkOnly` u-sampling, deterministic 80/20 holdout for semi-supervised EM, single-pass zero-alloc `monge_elkan` & `alias_best_match`, and exact Golden Record tie-breaker parity between in-memory and `--external`.

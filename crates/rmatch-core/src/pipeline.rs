@@ -53,6 +53,11 @@ pub struct ResolutionOutput {
 /// 3. Streaming Fellegi-Sunter scoring with TF adjustment and `cannot-link` hard vetoes.
 /// 4. Afforest WCC + local Anti-Chaining Correlation Clustering respecting `cannot-link`.
 /// 5. Golden Record survivorship & sample Waterfall explainability.
+///
+/// # Errors
+///
+/// Returns [`std::io::ErrorKind::InvalidData`] if `model` fails validation, or an I/O error if
+/// disk-spilled blocking fails.
 pub fn run_resolution(table: &RecordTable, model: &ModelSpec, opts: &RunOptions) -> io::Result<ResolutionOutput> {
     model.validate()?;
     let norm_cols = NormalizedColumns::build(table, model);
@@ -60,6 +65,11 @@ pub fn run_resolution(table: &RecordTable, model: &ModelSpec, opts: &RunOptions)
 }
 
 /// Same as [`run_resolution`], reusing pre-normalized comparison columns (e.g. after `train_em_with_norm`).
+///
+/// # Errors
+///
+/// Returns [`std::io::ErrorKind::InvalidData`] if `model` fails validation, or an I/O error if
+/// disk-spilled blocking fails.
 #[expect(
     clippy::too_many_lines,
     reason = "in-memory resolution pipeline orchestrates blocking, transitive cannot-links, clustering, and survivorship"
@@ -77,6 +87,10 @@ pub fn run_resolution_with_norm(
     bcfg.link_mode = model.link_mode;
     bcfg.force_external_spill = opts.force_external_spill;
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "review threshold in [0.0, 1.0] is stored as f32 for pair filtering"
+    )]
     let review_f32 = model.review_threshold as f32;
     let (blocking_stats, scored_pairs) =
         score_candidate_pairs_parallel(table, model, norm_cols, &tf_table, &bcfg, review_f32)?;
@@ -215,6 +229,7 @@ pub fn run_resolution_with_norm(
 ///
 /// Uses O(k) `ConflictKeyGroups` for `IinBin`/`Exact` `cannot_link_on_mismatch` rules (avoiding quadratic
 /// pair explosion on large components) and pairwise/representative checks for general level-based rules.
+#[expect(clippy::cast_possible_truncation, reason = "record indices are bounded by u32 RecordId capacity")]
 fn detect_transitive_cannot_links_on_wcc(
     n: usize,
     roots: &[u32],
@@ -341,6 +356,7 @@ pub struct AccuracyMetrics {
 /// Evaluate pairwise clustering Precision, Recall, and F1 against ground-truth entity IDs (`truth[rec_id]`)
 /// in `O(N)` time and memory using the exact cluster contingency table.
 #[must_use]
+#[expect(clippy::cast_precision_loss, reason = "precision and recall ratios intentionally convert pair counts to f64")]
 pub fn evaluate_cluster_accuracy(clusters: &ClusterResult, truth_entity_ids: &[u32]) -> AccuracyMetrics {
     let n = truth_entity_ids.len().min(clusters.record_to_cluster.len());
     let mut truth_counts: FastMap<u32, u64> = FastMap::default();
@@ -371,6 +387,7 @@ pub fn evaluate_cluster_accuracy(clusters: &ClusterResult, truth_entity_ids: &[u
 /// Extract top-k clusters directly from a [`RecordTable`] and [`ClusterResult`] in `O(C log k)` without
 /// building a throwaway [`RmatchIndex`].
 #[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "cluster count is bounded by u32 ClusterId capacity")]
 pub fn top_clusters_from_table(
     table: &RecordTable,
     clusters: &ClusterResult,
@@ -435,6 +452,10 @@ pub fn top_clusters_from_table(
 /// - City spelling variants (`Астана` / `Astana`, `Алматы` / `Almaty`).
 #[must_use]
 #[expect(clippy::too_many_lines, reason = "synthetic benchmark generator embeds name tables and perturbation rules")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "synthetic PRNG indexing and date fields intentionally take low bits of splitmix64"
+)]
 pub fn generate_synthetic_kz_dataset(num_records: usize, seed: u64) -> (RecordTable, Vec<u32>) {
     const FIRST_CYR: &[&str] = &[
         "Нұрлан",
@@ -771,6 +792,8 @@ th {{ color:var(--muted); font-weight:600; font-size:12px; text-transform:upperc
     html.push_str("<section><h2>Match Probability Distribution (Scored Non-Vetoed Pairs)</h2><div class='hist'>");
     for (bin, &cnt) in hist.iter().enumerate() {
         #[expect(clippy::cast_sign_loss, reason = "histogram bar percentage is non-negative in [0.0, 100.0]")]
+        #[expect(clippy::cast_possible_truncation, reason = "histogram bar percentage is bounded in [0, 100]")]
+        #[expect(clippy::cast_precision_loss, reason = "histogram bar percentage ratio intentionally uses f64")]
         let pct = ((cnt as f64 / max_bin as f64) * 100.0).round() as u32;
         let lbl = if bin == 9 { ".9–1.0".to_string() } else { format!(".{bin}–.{}", bin + 1) };
         let _ = write!(
@@ -901,6 +924,7 @@ pub fn render_html_report_from_index(index: &RmatchIndex) -> String {
 /// (`O(C log k)` top clusters + sample Waterfalls, zero full-table allocation).
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 #[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "cluster count is bounded by u32 ClusterId capacity")]
 pub fn render_html_report_from_external(
     title: &str,
     store: &crate::external::ExternalRecordStore,

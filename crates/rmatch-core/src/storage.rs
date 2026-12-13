@@ -106,8 +106,26 @@ impl StringColumn {
         self.len() == 0
     }
 
+    /// Return the UTF-8 string stored at row `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rmatch_core::storage::StringColumn;
+    ///
+    /// let mut col = StringColumn::new();
+    /// col.push("  Astana  ");
+    /// col.push_empty();
+    /// assert_eq!(col.get(0), "Astana");
+    /// assert_eq!(col.get(1), "");
+    /// ```
     #[must_use]
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "in-memory blob offsets always fit within usize")]
     pub fn get(&self, idx: usize) -> &str {
         let start = self.offsets[idx] as usize;
         let end = self.offsets[idx + 1] as usize;
@@ -199,6 +217,7 @@ impl RecordTable {
     ///
     /// # Panics
     /// Panics if more than `u16::MAX` distinct source names are registered.
+    #[expect(clippy::cast_possible_truncation, reason = "source_names length is asserted to stay below u16::MAX")]
     pub fn intern_source(&mut self, name: &str) -> SourceId {
         if let Some(pos) = self.source_names.iter().position(|s| s == name) {
             return SourceId(pos as u16);
@@ -230,6 +249,7 @@ impl RecordTable {
     }
 
     /// Append one record with values ordered parallel to [`RecordTable::column_names`].
+    #[expect(clippy::cast_possible_truncation, reason = "RecordTable supports up to u32::MAX dense RecordId rows")]
     pub fn push_row(&mut self, key: &str, source: SourceId, values: &[&str]) -> RecordId {
         let id = RecordId(self.source_ids.len() as u32);
         if key.trim().is_empty() {
@@ -250,6 +270,7 @@ impl RecordTable {
     }
 
     /// Append one record from a key-value map. Unknown columns are ignored unless `extend_schema` is true.
+    #[expect(clippy::cast_possible_truncation, reason = "RecordTable supports up to u32::MAX dense RecordId rows")]
     pub fn push_map(
         &mut self,
         key: &str,
@@ -284,6 +305,7 @@ impl RecordTable {
     }
 
     /// Append all rows from another [`RecordTable`], assigning `source_name` to the appended rows.
+    #[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
     pub fn append_table(&mut self, other: &RecordTable, source_name: &str) {
         let src = self.intern_source(source_name);
         let mut col_map = Vec::with_capacity(other.column_names.len());

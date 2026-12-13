@@ -21,6 +21,7 @@ pub fn jaro(a: &str, b: &str) -> f64 {
 }
 
 #[expect(clippy::many_single_char_names, reason = "standard Jaro algorithm variable notation (a, b, i, j, k)")]
+#[expect(clippy::cast_precision_loss, reason = "Jaro similarity ratios intentionally convert string lengths to f64")]
 fn jaro_slice<T: PartialEq>(a: &[T], b: &[T]) -> f64 {
     let la = a.len();
     let lb = b.len();
@@ -83,6 +84,7 @@ fn jaro_slice<T: PartialEq>(a: &[T], b: &[T]) -> f64 {
 
 /// Jaro-Winkler similarity in `[0.0, 1.0]` with standard prefix scaling `p = 0.1` (up to 4 chars).
 #[must_use]
+#[expect(clippy::cast_precision_loss, reason = "prefix length is bounded by 4")]
 pub fn jaro_winkler(a: &str, b: &str) -> f64 {
     let j = jaro(a, b);
     if j <= 0.7 {
@@ -106,6 +108,7 @@ pub fn damerau_levenshtein_distance(a: &str, b: &str) -> usize {
     dl_slice(&ca, &cb)
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "u16 DP path is guarded by la < u16::MAX and lb < u16::MAX")]
 fn dl_slice<T: PartialEq>(a: &[T], b: &[T]) -> usize {
     let la = a.len();
     let lb = b.len();
@@ -180,6 +183,10 @@ fn dl_slice<T: PartialEq>(a: &[T], b: &[T]) -> usize {
 
 /// Normalized Damerau-Levenshtein similarity `1.0 - dist / max(len_a, len_b)` in `[0.0, 1.0]`.
 #[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "normalized edit similarity intentionally converts distance and length to f64"
+)]
 pub fn damerau_levenshtein_sim(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
@@ -268,6 +275,7 @@ impl<'a> TokenBuf<'a> {
 
 /// Token-level Jaccard similarity in `[0.0, 1.0]`.
 #[must_use]
+#[expect(clippy::cast_precision_loss, reason = "Jaccard ratio intentionally converts token counts to f64")]
 pub fn jaccard_tokens(a: &str, b: &str) -> f64 {
     if a == b {
         return if a.is_empty() { 0.0 } else { 1.0 };
@@ -480,6 +488,10 @@ pub fn monge_elkan(a: &str, b: &str) -> f64 {
 
 /// Single-pass symmetric Monge-Elkan over pre-split token slices (zero heap allocs for `<= 16` tokens).
 #[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Monge-Elkan mean intentionally divides accumulated similarity by token count as f64"
+)]
 fn monge_elkan_tokens(ta: &[&str], tb: &[&str]) -> f64 {
     let na = ta.len();
     let nb = tb.len();

@@ -8,10 +8,10 @@ Depends on `serde`, `serde_json`, `toml`, and optional `memmap2`. Compiles to `w
 
 ```toml
 [dependencies]
-rmatch-core = "0.1.0"
+rmatch-core = "0.1.1"
 
 # Buffer-backed mode without memmap2 (ready for wasm32):
-# rmatch-core = { version = "0.1.0", default-features = false }
+# rmatch-core = { version = "0.1.1", default-features = false }
 ```
 
 ## Quick Example

@@ -67,6 +67,15 @@ pub struct IinBinInfo {
 
 /// Apply the requested [`NormalizeMode`] to `input`, returning a zero-allocation borrowed slice
 /// when the input is already canonical.
+///
+/// # Examples
+///
+/// ```
+/// use rmatch_core::normalize::{NormalizeMode, normalize_value_cow};
+///
+/// assert_eq!(normalize_value_cow("Нұрлан Ахметов", NormalizeMode::KzRuLat), "nurlan ahmetov");
+/// assert_eq!(normalize_value_cow("ТОО \"Астана-Строй\"", NormalizeMode::OpfStrip), "astana stroi");
+/// ```
 #[must_use]
 pub fn normalize_value_cow(input: &str, mode: NormalizeMode) -> Cow<'_, str> {
     let trimmed = input.trim();
@@ -711,8 +720,8 @@ pub fn validate_iin_bin(input: &str) -> Option<IinBinInfo> {
         _ => return None,
     };
     let year = century + i32::try_from(d[0] * 10 + d[1]).ok()?;
-    let month = (d[2] * 10 + d[3]) as u8;
-    let day = (d[4] * 10 + d[5]) as u8;
+    let month = u8::try_from(d[2] * 10 + d[3]).ok()?;
+    let day = u8::try_from(d[4] * 10 + d[5]).ok()?;
     if !is_valid_ymd(year, month, day) {
         return None;
     }
@@ -742,7 +751,7 @@ pub fn compute_iin_bin_check_digit(prefix11: &str) -> Option<u8> {
     if check == 10 {
         check = d.iter().zip(W2).map(|(&a, w)| a * w).sum::<u32>() % 11;
     }
-    if check == 10 { None } else { Some(check as u8) }
+    if check == 10 { None } else { u8::try_from(check).ok() }
 }
 
 fn is_leap_year(year: i32) -> bool {

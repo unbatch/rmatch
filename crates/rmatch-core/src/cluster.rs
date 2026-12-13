@@ -98,6 +98,7 @@ pub fn afforest_wcc(n: usize, edges: &[(RecordId, RecordId)]) -> Vec<u32> {
     afforest_wcc_serial(n, edges)
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "WCC node count is bounded by u32 RecordId capacity")]
 fn afforest_wcc_serial(n: usize, edges: &[(RecordId, RecordId)]) -> Vec<u32> {
     let mut parent: Vec<u32> = (0..n as u32).collect();
     for &(a, b) in edges {
@@ -134,6 +135,7 @@ fn afforest_wcc_serial(n: usize, edges: &[(RecordId, RecordId)]) -> Vec<u32> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(clippy::cast_possible_truncation, reason = "WCC node count is bounded by u32 RecordId capacity")]
 fn afforest_wcc_parallel(n: usize, edges: &[(RecordId, RecordId)]) -> Vec<u32> {
     let parent: Vec<AtomicU32> = (0..n as u32).map(AtomicU32::new).collect();
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(16);
@@ -298,6 +300,10 @@ pub fn cluster_records_with_sources(
     clippy::too_many_lines,
     reason = "WCC clustering orchestrates cannot-link refinement, anti-chaining, and CSR packing"
 )]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "record, cluster, and CSR offset indices are bounded by u32 RecordId capacity"
+)]
 pub(crate) fn cluster_records_from_wcc(
     n: usize,
     roots: &[u32],
@@ -450,6 +456,10 @@ pub(crate) fn cluster_records_from_wcc(
 }
 
 /// Compute per-cluster confidence for `refined_clusters` in `O(|V_multi| + |E|)` (never `O(k^2)`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "cluster indices fit in u32 and mean confidence in [0.0, 1.0] is stored as f32"
+)]
 pub(crate) fn compute_refined_cluster_confidences(
     refined_clusters: &[Vec<u32>],
     edge_weights: &FastMap<(u32, u32), f32>,
@@ -1125,6 +1135,10 @@ fn find_best_cluster_split(members: &[usize], k: usize, weights: &[f64]) -> Opti
     clippy::too_many_lines,
     reason = "sparse correlation clustering handles large components with cannot-link constraints"
 )]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "missing-edge penalty calculation intentionally converts member counts to f64"
+)]
 fn refine_large_component_sparse(
     comp: &[u32],
     edges: &[(usize, usize, f32)],
@@ -1398,6 +1412,7 @@ fn refine_large_component_sparse(
     clippy::implicit_hasher,
     reason = "public survivorship API takes standard HashMap<String, SurvivorshipStrategy>"
 )]
+#[expect(clippy::cast_possible_truncation, reason = "cluster count is bounded by u32 ClusterId capacity")]
 pub fn build_golden_records(
     table: &RecordTable,
     clusters: &ClusterResult,

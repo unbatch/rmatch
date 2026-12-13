@@ -52,6 +52,11 @@ impl DataFormat {
 }
 
 /// Read a tabular file (Parquet, CSV, TSV, or JSONL) into a compact [`RecordTable`].
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` cannot be opened or read, or [`ErrorKind::InvalidData`] if the
+/// file cannot be parsed according to its detected format.
 pub fn read_table(path: &Path, source_name: &str, id_column: Option<&str>) -> io::Result<RecordTable> {
     match DataFormat::from_path(path) {
         DataFormat::Csv => read_delimited_file(path, b',', source_name, id_column),
@@ -62,6 +67,11 @@ pub fn read_table(path: &Path, source_name: &str, id_column: Option<&str>) -> io
 }
 
 /// Read a CSV or TSV file via streaming [`BufReader`] directly into a [`RecordTable`].
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` cannot be opened or read, or [`ErrorKind::InvalidData`] on
+/// malformed CSV/TSV syntax, invalid UTF-8, or rows exceeding [`MAX_CSV_ROW_BYTES`].
 pub fn read_delimited_file(
     path: &Path,
     delimiter: u8,
@@ -74,6 +84,11 @@ pub fn read_delimited_file(
 }
 
 /// Parse RFC-4180 CSV/TSV text into a [`RecordTable`].
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidInput`] if `delimiter` is invalid, or [`ErrorKind::InvalidData`] on
+/// empty/malformed CSV/TSV input or rows exceeding [`MAX_CSV_ROW_BYTES`].
 pub fn read_delimited_str(
     input: &str,
     delimiter: u8,
@@ -100,6 +115,11 @@ const MAX_ARROW_DICT_DEPTH: u8 = 8;
 /// Handles UTF-8 BOM, quoted fields, doubled `""` quotes, `\r\n`/`\n`/`\r` line endings,
 /// and embedded newlines inside quoted fields. Rejects unclosed quoted fields at EOF and
 /// single rows exceeding [`MAX_CSV_ROW_BYTES`].
+///
+/// # Errors
+///
+/// Returns an I/O error if reading from `reader` fails, [`ErrorKind::InvalidInput`] for an invalid
+/// delimiter, or [`ErrorKind::InvalidData`] on malformed CSV/TSV rows or invalid UTF-8.
 pub fn read_delimited_reader<R: BufRead>(
     reader: R,
     delimiter: u8,
@@ -435,6 +455,11 @@ impl<R: BufRead> CsvStreamReader<R> {
 }
 
 /// Read a newline-delimited JSON (JSONL) file into a [`RecordTable`] with bounded line size and UTF-8 BOM stripping.
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` cannot be opened or read, or [`ErrorKind::InvalidData`] if a line
+/// exceeds [`MAX_JSONL_LINE_BYTES`], contains invalid UTF-8, or is not a valid JSON object.
 pub fn read_jsonl_file(path: &Path, source_name: &str, id_column: Option<&str>) -> io::Result<RecordTable> {
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(64 * 1024, file);
@@ -518,6 +543,11 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: u
 }
 
 /// Read an Apache Parquet file via streaming Arrow `RecordBatch`es into a [`RecordTable`].
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` cannot be opened, or [`ErrorKind::InvalidData`] if the Parquet
+/// metadata or batches fail to decode.
 pub fn read_parquet_file(path: &Path, source_name: &str, id_column: Option<&str>) -> io::Result<RecordTable> {
     let file = File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -541,6 +571,10 @@ pub fn read_parquet_file(path: &Path, source_name: &str, id_column: Option<&str>
 }
 
 /// Append an Arrow [`RecordBatch`] into a [`RecordTable`] without intermediate JSON/Python conversions.
+///
+/// # Errors
+///
+/// Returns an I/O error if appending rows fails (currently infallible for in-memory tables).
 pub fn append_record_batch(
     table: &mut RecordTable,
     batch: &RecordBatch,
@@ -619,6 +653,15 @@ pub fn append_record_batch(
 
 /// Write cluster assignments (`record_id,record_key,source,cluster_id,cluster_size,cluster_confidence`)
 /// in CSV, JSONL, or Parquet format.
+///
+/// # Errors
+///
+/// Returns an I/O error if parent directories or the output file cannot be created/written, or
+/// [`ErrorKind::InvalidData`] if Parquet batch encoding fails.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RecordTable row indices and cluster sizes are bounded by u32 RecordId capacity"
+)]
 pub fn write_clusters(path: &Path, table: &RecordTable, clusters: &ClusterResult) -> io::Result<()> {
     ensure_parent_dir(path)?;
     match DataFormat::from_path(path) {
@@ -711,6 +754,11 @@ pub fn write_clusters(path: &Path, table: &RecordTable, clusters: &ClusterResult
 }
 
 /// Write scored candidate pairs in CSV, JSONL, or Parquet format.
+///
+/// # Errors
+///
+/// Returns an I/O error if the output file cannot be created or written, or
+/// [`ErrorKind::InvalidData`] if Parquet batch encoding fails.
 pub fn write_pairs(path: &Path, table: &RecordTable, pairs: &[ScoredPair]) -> io::Result<()> {
     ensure_parent_dir(path)?;
     match DataFormat::from_path(path) {
@@ -794,6 +842,11 @@ pub fn write_pairs(path: &Path, table: &RecordTable, pairs: &[ScoredPair]) -> io
 }
 
 /// Write Golden Records in CSV, JSONL, or Parquet format.
+///
+/// # Errors
+///
+/// Returns an I/O error if the output file cannot be created or written, or
+/// [`ErrorKind::InvalidData`] if JSON or Parquet serialization fails.
 pub fn write_golden_records(path: &Path, columns: &[String], golden: &[GoldenRecord]) -> io::Result<()> {
     ensure_parent_dir(path)?;
     match DataFormat::from_path(path) {
@@ -839,7 +892,9 @@ pub fn write_golden_records(path: &Path, columns: &[String], golden: &[GoldenRec
             for chunk in golden.chunks(PARQUET_ROW_GROUP_ROWS) {
                 let mut arrays: Vec<Arc<dyn Array>> = vec![
                     Arc::new(UInt32Array::from(chunk.iter().map(|g| g.cluster_id).collect::<Vec<_>>())),
-                    Arc::new(UInt32Array::from(chunk.iter().map(|g| g.member_count as u32).collect::<Vec<_>>())),
+                    Arc::new(UInt32Array::from(
+                        chunk.iter().map(|g| u32::try_from(g.member_count).unwrap_or(u32::MAX)).collect::<Vec<_>>(),
+                    )),
                     Arc::new(Float32Array::from(chunk.iter().map(|g| g.confidence).collect::<Vec<_>>())),
                 ];
                 for col in columns {
@@ -857,6 +912,11 @@ pub fn write_golden_records(path: &Path, columns: &[String], golden: &[GoldenRec
 }
 
 /// Expand a single path, comma-separated path list, directory, or glob wildcard (`*`, `?`) into a sorted list of files.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidInput`] if `spec` yields no paths, [`ErrorKind::NotFound`] if a
+/// file, directory, or glob matches nothing, or an I/O error if directory traversal fails.
 pub fn expand_input_paths(spec: &str) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for raw_part in spec.split(',') {
@@ -995,6 +1055,11 @@ fn expand_glob_path(pattern: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Peek column names from a Parquet, CSV/TSV, or JSONL file without reading the full file.
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` cannot be opened or read, or [`ErrorKind::InvalidData`] if the
+/// file is empty, contains invalid UTF-8, or has a malformed header/JSONL payload.
 pub fn peek_schema_columns(path: &Path) -> io::Result<Vec<String>> {
     match DataFormat::from_path(path) {
         DataFormat::Parquet => {
@@ -1067,6 +1132,10 @@ pub fn peek_schema_columns(path: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Union schema column names across multiple input files while preserving first-seen order.
+///
+/// # Errors
+///
+/// Returns any I/O or format error produced while peeking schema columns of an input file.
 pub fn peek_union_schema_columns(paths: &[PathBuf]) -> io::Result<Vec<String>> {
     let mut columns = Vec::new();
     for p in paths {
@@ -1081,6 +1150,11 @@ pub fn peek_union_schema_columns(paths: &[PathBuf]) -> io::Result<Vec<String>> {
 
 /// Stream one or more Parquet/CSV/TSV/JSONL files directly into a disk-backed mmap'd [`ExternalRecordStore`]
 /// with O(1) heap RAM (zero full-table allocation — scales to 1B+ rows).
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidInput`] if `paths` is empty, an I/O error if input or spill files
+/// fail, or [`ErrorKind::InvalidData`] if any input file fails to parse.
 pub fn ingest_paths_to_external(
     paths: &[PathBuf],
     source_name: &str,
@@ -1334,6 +1408,15 @@ fn stream_parquet_to_external(
 
 /// Stream cluster assignments directly from an [`ExternalRecordStore`] + [`ExternalClusterResult`]
 /// in CSV, TSV, JSONL, or chunked Parquet format (bounded RAM for 1B+ rows).
+///
+/// # Errors
+///
+/// Returns an I/O error if the output file cannot be created or written, or
+/// [`ErrorKind::InvalidData`] if Parquet batch encoding fails.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "ExternalRecordStore row indices and cluster sizes are bounded by u32 RecordId capacity"
+)]
 pub fn write_clusters_external(
     path: &Path,
     store: &ExternalRecordStore,
@@ -1424,6 +1507,11 @@ pub fn write_clusters_external(
 }
 
 /// Stream scored pairs directly from [`ExternalScoredPairs`] to CSV, TSV, JSONL, or chunked Parquet.
+///
+/// # Errors
+///
+/// Returns an I/O error if the output file or pair stream fails, or [`ErrorKind::InvalidData`] if
+/// Parquet batch encoding fails.
 pub fn write_pairs_external(path: &Path, store: &ExternalRecordStore, pairs: &ExternalScoredPairs) -> io::Result<()> {
     ensure_parent_dir(path)?;
     match DataFormat::from_path(path) {
@@ -1521,6 +1609,11 @@ pub fn write_pairs_external(path: &Path, store: &ExternalRecordStore, pairs: &Ex
 }
 
 /// Stream Golden Records directly from [`ExternalRecordStore`] + [`ExternalClusterResult`] to CSV, TSV, JSONL, or chunked Parquet.
+///
+/// # Errors
+///
+/// Returns an I/O error if the output file cannot be created or written, or
+/// [`ErrorKind::InvalidData`] if JSON or Parquet serialization fails.
 #[expect(
     clippy::implicit_hasher,
     reason = "public survivorship API takes standard HashMap<String, SurvivorshipStrategy>"
@@ -1580,7 +1673,9 @@ pub fn write_golden_records_external(
                 }
                 let mut arrays: Vec<Arc<dyn Array>> = vec![
                     Arc::new(UInt32Array::from(buf.iter().map(|g| g.cluster_id).collect::<Vec<_>>())),
-                    Arc::new(UInt32Array::from(buf.iter().map(|g| g.member_count as u32).collect::<Vec<_>>())),
+                    Arc::new(UInt32Array::from(
+                        buf.iter().map(|g| u32::try_from(g.member_count).unwrap_or(u32::MAX)).collect::<Vec<_>>(),
+                    )),
                     Arc::new(Float32Array::from(buf.iter().map(|g| g.confidence).collect::<Vec<_>>())),
                 ];
                 for col in columns {
@@ -1790,22 +1885,22 @@ fn arrow_value_to_string_depth(arr: &dyn Array, row: usize, depth: u8) -> Cow<'_
         return Cow::Borrowed(if a.value(row) { "true" } else { "false" });
     }
     if let Some(a) = arr.as_any().downcast_ref::<Date32Array>() {
-        return Cow::Owned(civil_iso_from_days(a.value(row)));
+        return Cow::Owned(civil_iso_from_days(i64::from(a.value(row))));
     }
     if let Some(a) = arr.as_any().downcast_ref::<Date64Array>() {
-        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000) as i32));
+        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000)));
     }
     if let Some(a) = arr.as_any().downcast_ref::<TimestampSecondArray>() {
-        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400) as i32));
+        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400)));
     }
     if let Some(a) = arr.as_any().downcast_ref::<TimestampMillisecondArray>() {
-        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000) as i32));
+        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000)));
     }
     if let Some(a) = arr.as_any().downcast_ref::<TimestampMicrosecondArray>() {
-        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000_000) as i32));
+        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000_000)));
     }
     if let Some(a) = arr.as_any().downcast_ref::<TimestampNanosecondArray>() {
-        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000_000_000) as i32));
+        return Cow::Owned(civil_iso_from_days(a.value(row).div_euclid(86_400_000_000_000)));
     }
     if let Some(a) = arr.as_any().downcast_ref::<Decimal128Array>() {
         return Cow::Owned(a.value_as_string(row));
@@ -1871,8 +1966,9 @@ fn dictionary_value_to_string(arr: &dyn Array, row: usize, depth: u8) -> Option<
 }
 
 /// Howard Hinnant's civil-from-days conversion (days since `1970-01-01` -> `YYYY-MM-DD`).
-fn civil_iso_from_days(days: i32) -> String {
-    let z = i64::from(days) + 719_468;
+fn civil_iso_from_days(days: i64) -> String {
+    let clamped = days.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let z = clamped + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097).cast_unsigned();
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;

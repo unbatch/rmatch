@@ -21,6 +21,11 @@ use wasm_bindgen::prelude::*;
 
 /// Deduplicate an RFC-4180 CSV string 100% inside the browser and return JSON with summary,
 /// top clusters, Waterfall explanations, and Golden Records CSV.
+///
+/// # Errors
+///
+/// Returns a [`JsValue`] error string if `model_toml` fails to parse or validate, `csv_text` is
+/// empty or malformed, resolution fails, or JSON serialization fails.
 #[wasm_bindgen]
 pub fn dedupe_csv_json(csv_text: &str, model_toml: &str, run_em: bool) -> Result<String, JsValue> {
     let parsed_model = if model_toml.trim().is_empty() {
@@ -84,6 +89,10 @@ fn resolve_preset(name: &str) -> Result<ModelSpec, String> {
 }
 
 /// Return a built-in domain preset model as JSON (`person_global`, `person_kz`, `company`, `product`).
+///
+/// # Errors
+///
+/// Returns a [`JsValue`] error string if `name` is not a recognized preset or JSON serialization fails.
 #[wasm_bindgen]
 pub fn preset_model_json(name: &str) -> Result<String, JsValue> {
     let spec = resolve_preset(name).map_err(|e| JsValue::from_str(&e))?;
@@ -91,6 +100,10 @@ pub fn preset_model_json(name: &str) -> Result<String, JsValue> {
 }
 
 /// Return a built-in domain preset model as TOML (`person_global`, `person_kz`, `company`, `product`).
+///
+/// # Errors
+///
+/// Returns a [`JsValue`] error string if `name` is not a recognized preset or TOML serialization fails.
 #[wasm_bindgen]
 pub fn preset_model_toml(name: &str) -> Result<String, JsValue> {
     let spec = resolve_preset(name).map_err(|e| JsValue::from_str(&e))?;
@@ -98,6 +111,10 @@ pub fn preset_model_toml(name: &str) -> Result<String, JsValue> {
 }
 
 /// Validate a `model.toml` string and return `ModelSpec::diagnostics()` as a JSON array of strings.
+///
+/// # Errors
+///
+/// Returns a [`JsValue`] error string if `model_toml` cannot be parsed or JSON serialization fails.
 #[wasm_bindgen]
 pub fn model_diagnostics_json(model_toml: &str) -> Result<String, JsValue> {
     let spec = ModelSpec::from_toml_str(model_toml).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -107,6 +124,10 @@ pub fn model_diagnostics_json(model_toml: &str) -> Result<String, JsValue> {
 /// Normalize text in the browser using any `rmatch` normalizer (`none`, `lower_trim`, `ascii_fold`,
 /// `kz_ru_lat`, `opf_strip`, `phonetic`, `name_tokens`, `phone`, `date`, `iin_bin`, `email`,
 /// `id_alnum`, `alias_kz_ru_lat`).
+///
+/// # Errors
+///
+/// Returns a [`JsValue`] error string if `mode` is not a supported normalizer name.
 #[wasm_bindgen]
 pub fn normalize_text(mode: &str, input: &str) -> Result<String, JsValue> {
     let m = match mode.trim().to_ascii_lowercase().as_str() {
@@ -148,6 +169,10 @@ pub struct WasmRmatchIndex {
 #[wasm_bindgen]
 impl WasmRmatchIndex {
     /// Open an `RMATCH01` byte buffer with optional full CRC32C verification (zero extra section copies).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if `bytes` is not a valid `RMATCH01` index or fails verification.
     #[wasm_bindgen(constructor)]
     pub fn from_bytes(bytes: &[u8], verify_full: bool) -> Result<Self, JsValue> {
         let mode = if verify_full { VerifyMode::Full } else { VerifyMode::Structural };
@@ -168,6 +193,10 @@ impl WasmRmatchIndex {
     }
 
     /// Return provenance, model metadata, and cluster summary JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if JSON serialization fails.
     pub fn stats_json(&self) -> Result<String, JsValue> {
         let obj = serde_json::json!({
             "provenance": self.inner.provenance,
@@ -180,11 +209,21 @@ impl WasmRmatchIndex {
     }
 
     /// Match an incoming JSON record string against the loaded `RMATCH01` index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if `min_prob` is non-finite, `query_json` is invalid,
+    /// or JSON serialization fails.
     pub fn match_json(&self, query_json: &str, top_k: usize, min_prob: f64) -> Result<String, JsValue> {
         self.match_grouped_json(query_json, top_k, min_prob, false)
     }
 
     /// Match an incoming JSON record string with optional cluster-level hit deduplication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if `min_prob` is non-finite, `query_json` is invalid,
+    /// or JSON serialization fails.
     pub fn match_grouped_json(
         &self,
         query_json: &str,
@@ -202,12 +241,21 @@ impl WasmRmatchIndex {
     }
 
     /// Return the largest resolved entity clusters as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if JSON serialization fails.
     pub fn top_clusters_json(&self, limit: usize, min_size: usize) -> Result<String, JsValue> {
         let clusters = self.inner.top_clusters(limit.min(10_000), min_size.max(1));
         serde_json::to_string(&clusters).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Return Waterfall explanation JSON for two indexed record keys or IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if either key is not found, a record ID is out of range,
+    /// or JSON serialization fails.
     pub fn explain_ids_json(&self, left_key: &str, right_key: &str) -> Result<String, JsValue> {
         let lid = self
             .inner
@@ -222,6 +270,10 @@ impl WasmRmatchIndex {
     }
 
     /// Return Waterfall explanation JSON for two inline records using this index's model and TF table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if either JSON record is invalid or JSON serialization fails.
     pub fn explain_records_json(&self, left_json: &str, right_json: &str) -> Result<String, JsValue> {
         let ma = parse_record_json_map(left_json).map_err(|e| JsValue::from_str(&e))?;
         let mb = parse_record_json_map(right_json).map_err(|e| JsValue::from_str(&e))?;
@@ -231,6 +283,10 @@ impl WasmRmatchIndex {
     }
 
     /// Fetch an indexed source record and its cluster membership by key or numeric ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if `key_or_id` is not found, out of range, or JSON serialization fails.
     pub fn get_entity_json(&self, key_or_id: &str) -> Result<String, JsValue> {
         let rid = self
             .inner
@@ -241,6 +297,10 @@ impl WasmRmatchIndex {
     }
 
     /// Inspect a resolved cluster by `cluster_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsValue`] error string if `cluster_id` does not exist or JSON serialization fails.
     pub fn cluster_json(&self, cluster_id: u32) -> Result<String, JsValue> {
         let view = self
             .inner

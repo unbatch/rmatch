@@ -303,6 +303,24 @@ impl Default for ModelSpec {
 
 impl ModelSpec {
     /// Parse a declarative `model.toml` configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if `input` is not valid TOML or fails [`ModelSpec::validate`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> std::io::Result<()> {
+    /// use rmatch_core::model::ModelSpec;
+    ///
+    /// let spec = ModelSpec::default_person_global();
+    /// let toml = spec.to_toml_string()?;
+    /// let parsed = ModelSpec::from_toml_str(&toml)?;
+    /// assert_eq!(parsed.name, spec.name);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn from_toml_str(input: &str) -> io::Result<Self> {
         let spec: Self = toml::from_str(input)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("invalid model.toml: {e}")))?;
@@ -311,12 +329,20 @@ impl ModelSpec {
     }
 
     /// Serialize this model specification to pretty TOML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if TOML serialization fails.
     pub fn to_toml_string(&self) -> io::Result<String> {
         toml::to_string_pretty(self)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("failed to serialize model.toml: {e}")))
     }
 
     /// Parse from JSON (used by `RMATCH01` `ModelSection`, HTTP, and FFI).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if `input` is not valid JSON or fails [`ModelSpec::validate`].
     pub fn from_json_str(input: &str) -> io::Result<Self> {
         let spec: Self = serde_json::from_str(input)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("invalid model JSON: {e}")))?;
@@ -325,6 +351,10 @@ impl ModelSpec {
     }
 
     /// Serialize to compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if JSON serialization fails.
     pub fn to_json_string(&self) -> io::Result<String> {
         serde_json::to_string(self)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("failed to serialize model JSON: {e}")))
@@ -983,6 +1013,11 @@ impl ModelSpec {
     }
 
     /// Validate mathematical invariants (`lambda`, probabilities, thresholds, non-empty rules).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidData`] if any probability, threshold, blocking rule, or
+    /// comparison level violates model invariants.
     #[expect(clippy::too_many_lines, reason = "validates all model invariants in one sequential checklist")]
     pub fn validate(&self) -> io::Result<()> {
         let bad = |msg: String| io::Error::new(ErrorKind::InvalidData, msg);

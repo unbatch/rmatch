@@ -89,6 +89,7 @@ impl DictBuilder {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "in-memory dictionary blob offsets fit in usize")]
     fn bytes_of(&self, id: u32) -> &[u8] {
         let idx = id as usize;
         let s = self.off[idx] as usize;
@@ -96,6 +97,7 @@ impl DictBuilder {
         &self.blob[s..e]
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "power-of-two hash table mask uses only low hash bits")]
     fn grow(&mut self) {
         let new_cap = (self.slots.len() * 2).max(64);
         let mask = new_cap - 1;
@@ -111,6 +113,10 @@ impl DictBuilder {
         self.slots = new_slots;
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "interned dictionary ID is asserted < EMPTY_SLOT (u32::MAX) and table mask uses low hash bits"
+    )]
     fn intern(&mut self, s: &str) -> u32 {
         assert!(self.count < EMPTY_SLOT as usize, "DictBuilder capacity exceeded");
         // Keep load factor <= 0.70 for O(1) probing.
@@ -282,6 +288,10 @@ struct GraphBuildInputs {
 }
 
 /// Build an `RGRAPH01` binary snapshot in memory from entity resolution outputs.
+///
+/// # Errors
+///
+/// Returns an I/O error if serializing `RGRAPH01` sections into the output buffer fails.
 pub fn build_rgraph01_bytes(
     dataset: &str,
     table: &RecordTable,
@@ -297,6 +307,10 @@ pub fn build_rgraph01_bytes(
 }
 
 /// Write an `RGRAPH01` binary snapshot atomically to `path` via streaming `BufWriter<File>`.
+///
+/// # Errors
+///
+/// Returns an I/O error if creating, writing, or atomically renaming the snapshot file fails.
 #[cfg(not(target_family = "wasm"))]
 pub fn write_rgraph01(
     path: &Path,
@@ -313,10 +327,18 @@ pub fn write_rgraph01(
 
 /// Write an `RGRAPH01` binary snapshot directly from a disk-backed [`ExternalRecordStore`] +
 /// [`ExternalResolutionOutput`] without materializing a full `RecordTable` or `Vec<GoldenRecord>`.
+///
+/// # Errors
+///
+/// Returns an I/O error if streaming golden records or writing the `RGRAPH01` file fails.
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 #[expect(
     clippy::too_many_lines,
     reason = "external RGRAPH01 exporter streams GoldenEntity, SourceRecord, and Attribute nodes"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RGRAPH01 node/record/cluster IDs and f32 hot scores fit in u32/f32"
 )]
 pub fn write_rgraph01_external(
     path: &Path,
@@ -467,6 +489,10 @@ pub fn write_rgraph01_external(
 }
 
 #[expect(clippy::too_many_lines, reason = "collects nodes, edges, and attributes for in-memory RGRAPH01 export")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RGRAPH01 node/record/cluster IDs and f32 hot scores fit in u32/f32"
+)]
 fn collect_in_memory_inputs(
     table: &RecordTable,
     model: &ModelSpec,
@@ -679,6 +705,10 @@ fn write_rgraph01_atomic(path: &Path, dataset: &str, inputs: GraphBuildInputs) -
 
 /// 2-pass flat CSR builder + streaming section writer (zero `Vec<Vec<...>>` and zero giant output `Vec<u8>`).
 #[expect(clippy::too_many_lines, reason = "2-pass CSR builder and streaming RGRAPH01 section serializer")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RGRAPH01 header/directory counts, alignment padding, and CSR node indices fit in u32/usize"
+)]
 fn write_rgraph01_to_writer<W: Write>(
     w: &mut W,
     dataset: &str,
@@ -947,6 +977,7 @@ fn write_zeros<W: Write>(w: &mut W, mut count: usize) -> io::Result<()> {
     Ok(())
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "RGRAPH01 schema table counts fit in u32")]
 fn encode_rgraph_schema(alpha: f64, emit_cannot_link: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&1u32.to_le_bytes()); // schema version 1
@@ -1002,6 +1033,10 @@ fn encode_rgraph_schema(alpha: f64, emit_cannot_link: bool) -> Vec<u8> {
 #[expect(
     clippy::too_many_lines,
     reason = "Roaring/bitpacked LabelIndex encoder packs dense and sparse container runs per label"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Roaring chunk indices/elements and label index counts fit in u16/u32"
 )]
 fn encode_rgraph_label_index(labels: &[u8]) -> Vec<u8> {
     const INDEX_VERSION: u32 = 1;
@@ -1148,6 +1183,7 @@ fn encode_rgraph_label_index(labels: &[u8]) -> Vec<u8> {
     out
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "RGRAPH01 schema string length fits in u32")]
 fn write_len_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
@@ -1162,6 +1198,7 @@ struct RgraphSec<'a> {
 }
 
 impl<'a> RgraphSec<'a> {
+    #[expect(clippy::cast_possible_truncation, reason = "POD element size is at most a few bytes")]
     fn from_slice<T: Pod>(kind: u32, slice: &'a [T], optional: bool) -> Self {
         Self {
             kind,
@@ -1216,11 +1253,11 @@ mod tests {
             build_rgraph01_bytes("rich_graph", &table, &model, &res.clusters, &res.golden_records, &res.scored_pairs)
                 .unwrap();
         assert_eq!(&bytes[0..8], b"RGRAPH01");
-        assert_eq!(stats.bytes_written as usize, bytes.len());
+        assert_eq!(stats.bytes_written, bytes.len() as u64);
         // Verify MetadataJson (28), LabelIndex (35), and non-empty NodeAttrs (17) & EdgeAttrs (23) exist
         let sec_count = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
         let ds_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
-        let dir_start = align_up((HEADER_FIXED_BYTES + ds_len) as u64, 8) as usize;
+        let dir_start = usize::try_from(align_up((HEADER_FIXED_BYTES + ds_len) as u64, 8)).unwrap();
         let mut found_metadata = false;
         let mut found_label_index = false;
         let mut node_attr_rows = 0u64;
