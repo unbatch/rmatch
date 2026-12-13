@@ -1198,11 +1198,10 @@ struct RgraphSec<'a> {
 }
 
 impl<'a> RgraphSec<'a> {
-    #[expect(clippy::cast_possible_truncation, reason = "POD element size is at most a few bytes")]
     fn from_slice<T: Pod>(kind: u32, slice: &'a [T], optional: bool) -> Self {
         Self {
             kind,
-            elem_size: std::mem::size_of::<T>() as u32,
+            elem_size: u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX),
             elem_len: slice.len() as u64,
             bytes: as_bytes(slice),
             optional,

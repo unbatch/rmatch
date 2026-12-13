@@ -907,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn ffi_rejects_misaligned_handles_safely() {
+    fn ffi_rejects_null_and_misaligned_handles_safely() {
         type CheckFn = fn(*const RmatchIndexHandle, &CStr, &CStr, &CStr) -> *mut c_char;
 
         assert!(std::mem::align_of::<RmatchIndexHandle>() > 1);
@@ -915,6 +915,10 @@ mod tests {
         let misaligned_mut = ptr::without_provenance_mut::<RmatchIndexHandle>(1);
         assert!(!misaligned.is_aligned());
 
+        // SAFETY: `rmatch_index_*` checks NULL and `is_aligned()` before dereferencing `handle`.
+        unsafe { rmatch_index_warm(ptr::null()) };
+        // SAFETY: `rmatch_index_*` checks NULL and `is_aligned()` before dereferencing `handle`.
+        unsafe { rmatch_index_warm_hybrid(ptr::null()) };
         // SAFETY: `rmatch_index_*` checks `is_aligned()` before dereferencing `handle`.
         assert_eq!(unsafe { rmatch_index_record_count(misaligned) }, 0);
         // SAFETY: `rmatch_index_*` checks `is_aligned()` before dereferencing `handle`.
@@ -930,31 +934,49 @@ mod tests {
         let batch = CString::new("[{}]").unwrap();
         let key = CString::new("0").unwrap();
 
-        let checks: [(&str, CheckFn); 8] = [
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+        let checks: [(&str, CheckFn); 12] = [
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("stats", |h, _, _, _| unsafe { rmatch_index_stats_json(h) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("match_grouped", |h, q, _, _| unsafe { rmatch_index_match_grouped_json(h, q.as_ptr(), 5, 0.5, 0) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
+            ("match_grouped_bits", |h, q, _, _| unsafe {
+                rmatch_index_match_grouped_bits_json(h, q.as_ptr(), 5, 0.5_f64.to_bits(), 1)
+            }),
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
+            ("match", |h, q, _, _| unsafe { rmatch_index_match_json(h, q.as_ptr(), 5, 0.5) }),
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
+            ("match_ppm", |h, q, _, _| unsafe { rmatch_index_match_ppm_json(h, q.as_ptr(), 5, 500_000) }),
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("match_batch", |h, _, b, _| unsafe { rmatch_index_match_batch_json(h, b.as_ptr(), 5, 0.5, 0) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
+            ("match_batch_bits", |h, _, b, _| unsafe {
+                rmatch_index_match_batch_bits_json(h, b.as_ptr(), 5, 0.5_f64.to_bits(), 1)
+            }),
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("top_clusters", |h, _, _, _| unsafe { rmatch_index_top_clusters_json(h, 5, 1) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("explain_records", |h, q, _, _| unsafe { rmatch_index_explain_records_json(h, q.as_ptr(), q.as_ptr()) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("explain_ids", |h, _, _, k| unsafe { rmatch_index_explain_ids_json(h, k.as_ptr(), k.as_ptr()) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("get_entity", |h, _, _, k| unsafe { rmatch_index_get_entity_json(h, k.as_ptr()) }),
-            // SAFETY: all functions validate `handle.is_aligned()` before dereferencing.
+            // SAFETY: all functions validate NULL and `handle.is_aligned()` before dereferencing.
             ("get_cluster", |h, _, _, _| unsafe { rmatch_index_get_cluster_json(h, 0) }),
         ];
 
         for (label, call) in checks {
-            let ptr_out = call(misaligned, &q, &batch, &key);
-            assert!(ptr_out.is_null(), "{label} must reject misaligned handle");
+            let null_out = call(ptr::null(), &q, &batch, &key);
+            assert!(null_out.is_null(), "{label} must reject null handle");
             // SAFETY: each failing call records a valid thread-local NUL-terminated error message.
-            let err = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
-            assert!(err.contains("misaligned"), "{label} unexpected error: {err}");
+            let null_err = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
+            assert!(null_err.contains("null"), "{label} unexpected null error: {null_err}");
+
+            let mis_out = call(misaligned, &q, &batch, &key);
+            assert!(mis_out.is_null(), "{label} must reject misaligned handle");
+            // SAFETY: each failing call records a valid thread-local NUL-terminated error message.
+            let mis_err = unsafe { CStr::from_ptr(rmatch_last_error()) }.to_str().unwrap();
+            assert!(mis_err.contains("misaligned"), "{label} unexpected misaligned error: {mis_err}");
         }
     }
 }

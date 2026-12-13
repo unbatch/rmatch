@@ -236,7 +236,9 @@ impl DiskStringColumn {
     #[inline]
     pub fn get(&self, idx: usize) -> &str {
         let res = self.try_get(idx);
-        assert!(res.is_ok(), "{}", res.as_ref().err().map_or_else(String::new, ToString::to_string));
+        if let Err(err) = &res {
+            assert!(res.is_ok(), "{err}");
+        }
         res.unwrap_or("")
     }
 
@@ -1221,16 +1223,16 @@ struct PairSink {
 }
 
 impl PairSink {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped probability * 10.0 is in [0.0, 9.99999] and fits in usize"
-    )]
     fn write_one(&mut self, sp: ScoredPair) -> io::Result<()> {
         self.writer.write_all(&encode_scored_pair(sp))?;
         self.count += 1;
         if sp.vetoed {
             self.veto_count += 1;
         } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped probability * 10.0 is in [0.0, 9.99999] and fits in usize"
+            )]
             #[expect(clippy::cast_sign_loss, reason = "probability is clamped to [0.0, 1.0]")]
             let bin = ((sp.probability.clamp(0.0, 1.0) * 10.0).floor() as usize).min(9);
             self.score_histogram[bin] += 1;
@@ -1248,6 +1250,19 @@ impl PairSink {
 
 const WORKER_PAIR_FLUSH_BATCH: usize = 8_192;
 
+#[expect(clippy::cast_precision_loss, reason = "skew warning percentages intentionally convert counts to f64")]
+fn record_ext_skew_warning(stats: &mut BlockingStats, pass: &PassBlockStats, n: usize) {
+    if n >= 20 && pass.records_dropped_skew > 0 {
+        let pct = (pass.records_dropped_skew as f64 * 100.0) / n as f64;
+        if pct > 5.0 {
+            stats.warnings.push(format!(
+                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
+                pass.pass_name, pass.records_dropped_skew, pass.blocks_skipped_skew
+            ));
+        }
+    }
+}
+
 /// Execute the full billion-row external-memory Entity Resolution pipeline over a disk-backed [`ExternalRecordStore`].
 ///
 /// # Errors
@@ -1260,7 +1275,6 @@ const WORKER_PAIR_FLUSH_BATCH: usize = 8_192;
     clippy::cast_possible_truncation,
     reason = "external store row indices, SNM key lengths, and f32 review threshold fit in u32/f32"
 )]
-#[expect(clippy::cast_precision_loss, reason = "skew warning percentages intentionally convert counts to f64")]
 pub fn run_external_resolution(
     store: &ExternalRecordStore,
     model: &ModelSpec,
@@ -1439,15 +1453,7 @@ pub fn run_external_resolution(
 
                     blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
                     blocking_stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
-                    if n >= 20 && pass_stats.records_dropped_skew > 0 {
-                        let pct = (pass_stats.records_dropped_skew as f64 * 100.0) / n as f64;
-                        if pct > 5.0 {
-                            blocking_stats.warnings.push(format!(
-                                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
-                                pass_stats.pass_name, pass_stats.records_dropped_skew, pass_stats.blocks_skipped_skew
-                            ));
-                        }
-                    }
+                    record_ext_skew_warning(&mut blocking_stats, &pass_stats, n);
                     blocking_stats.passes.push(pass_stats);
                     prior_passes.push(ExternalPriorPass::Equi { fields: fields.clone(), sources, skewed_keys });
                 }
@@ -1623,15 +1629,7 @@ pub fn run_external_resolution(
 
                     blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
                     blocking_stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
-                    if n >= 20 && pass_stats.records_dropped_skew > 0 {
-                        let pct = (pass_stats.records_dropped_skew as f64 * 100.0) / n as f64;
-                        if pct > 5.0 {
-                            blocking_stats.warnings.push(format!(
-                                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
-                                pass_stats.pass_name, pass_stats.records_dropped_skew, pass_stats.blocks_skipped_skew
-                            ));
-                        }
-                    }
+                    record_ext_skew_warning(&mut blocking_stats, &pass_stats, n);
                     blocking_stats.passes.push(pass_stats);
                     prior_passes.push(ExternalPriorPass::Snm { rank: rank_region, window: *window, _dir: snm_dir });
                 }
@@ -1892,15 +1890,7 @@ pub fn run_external_resolution(
 
                     blocking_stats.total_pairs_emitted += pass_stats.pairs_emitted;
                     blocking_stats.total_blocks_skipped_skew += pass_stats.blocks_skipped_skew;
-                    if n >= 20 && pass_stats.records_dropped_skew > 0 {
-                        let pct = (pass_stats.records_dropped_skew as f64 * 100.0) / n as f64;
-                        if pct > 5.0 {
-                            blocking_stats.warnings.push(format!(
-                                "blocking pass '{}' dropped {} records ({pct:.1}% > 5%) across {} skewed blocks",
-                                pass_stats.pass_name, pass_stats.records_dropped_skew, pass_stats.blocks_skipped_skew
-                            ));
-                        }
-                    }
+                    record_ext_skew_warning(&mut blocking_stats, &pass_stats, n);
                     blocking_stats.passes.push(pass_stats);
                     prior_passes.push(ExternalPriorPass::Lsh {
                         bands: *bands,
@@ -2960,7 +2950,6 @@ fn read_u64_u32_file(path: &Path) -> io::Result<Vec<(u64, u32)>> {
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal streaming helper updates multiple parallel section writers")]
-#[expect(clippy::cast_possible_truncation, reason = "fence stride check uses low bits of u64 key count")]
 fn emit_radix_postings(
     p_paths: &[PathBuf],
     max_block_size: usize,
@@ -2985,8 +2974,8 @@ fn emit_radix_postings(
                 j += 1;
             }
             if j - i <= max_block_size {
-                let local_key_idx = (*b_keys_len - key_start) as usize;
-                if local_key_idx.is_multiple_of(BLOCK_FENCE_STRIDE) {
+                let local_key_idx = *b_keys_len - key_start;
+                if local_key_idx.is_multiple_of(BLOCK_FENCE_STRIDE as u64) {
                     b_fence_w.write_all(&key.to_le_bytes())?;
                     *b_fence_len += 1;
                 }
@@ -3182,15 +3171,17 @@ mod tests {
         let blob_path = dir.path.join("bad.blob");
         let off_path = dir.path.join("bad.off");
 
-        // Row 0: valid "ok" (0..2), Row 1: invalid UTF-8 [0xFF, 0xFE] (2..4), Row 2: inverted offsets (4..1)
+        // Row 0: valid "ok" (0..2), Row 1: invalid UTF-8 [0xFF, 0xFE] (2..4),
+        // Row 2: inverted offsets (4..1), Row 3: end past blob EOF (1..999),
+        // Row 4: huge u64::MAX offset (999..u64::MAX)
         fs::write(&blob_path, [b'o', b'k', 0xFF, 0xFE]).unwrap();
         let mut offs = Vec::new();
-        for o in [0u64, 2, 4, 1] {
+        for o in [0u64, 2, 4, 1, 999, u64::MAX] {
             offs.extend_from_slice(&o.to_le_bytes());
         }
         fs::write(&off_path, &offs).unwrap();
 
-        let col = DiskStringColumn::open(blob_path, off_path, 3, 4).unwrap();
+        let col = DiskStringColumn::open(blob_path, off_path, 5, 4).unwrap();
         assert_eq!(col.get(0), "ok");
         assert_eq!(col.try_get(0).unwrap(), "ok");
 
@@ -3198,16 +3189,48 @@ mod tests {
         assert_eq!(utf8_err.kind(), ErrorKind::InvalidData);
         assert!(utf8_err.to_string().contains("invalid UTF-8"), "unexpected error: {utf8_err}");
 
-        let range_err = col.try_get(2).unwrap_err();
-        assert_eq!(range_err.kind(), ErrorKind::InvalidData);
-        assert!(range_err.to_string().contains("out of bounds"), "unexpected error: {range_err}");
+        let inverted_err = col.try_get(2).unwrap_err();
+        assert_eq!(inverted_err.kind(), ErrorKind::InvalidData);
+        assert!(inverted_err.to_string().contains("out of bounds"), "unexpected error: {inverted_err}");
 
-        let oob_err = col.try_get(3).unwrap_err();
+        let past_eof_err = col.try_get(3).unwrap_err();
+        assert_eq!(past_eof_err.kind(), ErrorKind::InvalidData);
+        assert!(past_eof_err.to_string().contains("out of bounds"), "unexpected error: {past_eof_err}");
+
+        let max_off_err = col.try_get(4).unwrap_err();
+        assert_eq!(max_off_err.kind(), ErrorKind::InvalidData);
+
+        let oob_err = col.try_get(5).unwrap_err();
         assert_eq!(oob_err.kind(), ErrorKind::InvalidData);
+
+        let overflow_err = col.try_get(usize::MAX).unwrap_err();
+        assert_eq!(overflow_err.kind(), ErrorKind::InvalidData);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = col.get(1);
         }));
         assert!(panicked.is_err(), "DiskStringColumn::get must panic cleanly on invalid UTF-8");
+
+        // Empty column (0 rows, 0 bytes) and all-empty-string column (2 rows, 0 bytes)
+        let empty_blob = dir.path.join("empty.blob");
+        let empty_off = dir.path.join("empty.off");
+        fs::write(&empty_blob, []).unwrap();
+        fs::write(&empty_off, 0u64.to_le_bytes()).unwrap();
+        let empty_col = DiskStringColumn::open(empty_blob, empty_off, 0, 0).unwrap();
+        assert!(empty_col.is_empty());
+        assert_eq!(empty_col.try_get(0).unwrap_err().kind(), ErrorKind::InvalidData);
+
+        let blank_blob = dir.path.join("blank.blob");
+        let blank_off = dir.path.join("blank.off");
+        fs::write(&blank_blob, []).unwrap();
+        let mut blank_offs = Vec::new();
+        for o in [0u64, 0, 0] {
+            blank_offs.extend_from_slice(&o.to_le_bytes());
+        }
+        fs::write(&blank_off, &blank_offs).unwrap();
+        let blank_col = DiskStringColumn::open(blank_blob, blank_off, 2, 0).unwrap();
+        assert_eq!(blank_col.try_get(0).unwrap(), "");
+        assert_eq!(blank_col.get(1), "");
+        assert_eq!(blank_col.try_get(2).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

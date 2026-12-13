@@ -213,10 +213,6 @@ pub struct IndexMetadata {
 
 /// Compute 10-bin probability histogram and veto count from batch scored pairs.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "clamped probability * 10.0 is in [0.0, 9.99999] and fits in usize"
-)]
 pub fn compute_score_histogram(scored_pairs: &[ScoredPair]) -> ([u64; 10], u64) {
     let mut hist = [0u64; 10];
     let mut veto_count = 0u64;
@@ -224,6 +220,10 @@ pub fn compute_score_histogram(scored_pairs: &[ScoredPair]) -> ([u64; 10], u64) 
         if p.vetoed {
             veto_count += 1;
         } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped probability * 10.0 is in [0.0, 9.99999] and fits in usize"
+            )]
             #[expect(clippy::cast_sign_loss, reason = "probability is clamped to [0.0, 1.0]")]
             let bin = ((p.probability.clamp(0.0, 1.0) * 10.0).floor() as usize).min(9);
             hist[bin] += 1;
@@ -1877,13 +1877,12 @@ impl StreamingRmatchWriter {
         })
     }
 
-    #[expect(clippy::cast_possible_truncation, reason = "POD element size is at most a few bytes")]
     pub(crate) fn write_slice<T: Pod>(&mut self, kind: SectionKind, slice: &[T]) -> io::Result<()> {
         let bytes = as_bytes(slice);
-        self.write_reader(kind, std::mem::size_of::<T>() as u32, slice.len() as u64, &mut &*bytes)
+        let elem_size = u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX);
+        self.write_reader(kind, elem_size, slice.len() as u64, &mut &*bytes)
     }
 
-    #[expect(clippy::cast_possible_truncation, reason = "64-byte section alignment padding is at most 63 bytes")]
     pub(crate) fn write_reader<R: Read>(
         &mut self,
         kind: SectionKind,
@@ -1894,7 +1893,7 @@ impl StreamingRmatchWriter {
         let file = self.file.as_mut().ok_or_else(|| io::Error::other("StreamingRmatchWriter already closed"))?;
         let aligned = align_up(self.cursor, SECTION_ALIGN);
         if aligned > self.cursor {
-            write_zeros(file, (aligned - self.cursor) as usize)?;
+            write_zeros(file, usize::try_from(aligned - self.cursor).unwrap_or(0))?;
             self.cursor = aligned;
         }
         let offset = self.cursor;
@@ -1924,7 +1923,6 @@ impl StreamingRmatchWriter {
     }
 
     /// Write a section by streaming arbitrary chunks via a callback `f(&mut crc_writer)`.
-    #[expect(clippy::cast_possible_truncation, reason = "64-byte section alignment padding is at most 63 bytes")]
     pub(crate) fn write_streamed<F>(&mut self, kind: SectionKind, elem_size: u32, elem_len: u64, f: F) -> io::Result<()>
     where
         F: FnOnce(&mut CrcStreamWriter<'_>) -> io::Result<()>,
@@ -1932,7 +1930,7 @@ impl StreamingRmatchWriter {
         let file = self.file.as_mut().ok_or_else(|| io::Error::other("StreamingRmatchWriter already closed"))?;
         let aligned = align_up(self.cursor, SECTION_ALIGN);
         if aligned > self.cursor {
-            write_zeros(file, (aligned - self.cursor) as usize)?;
+            write_zeros(file, usize::try_from(aligned - self.cursor).unwrap_or(0))?;
             self.cursor = aligned;
         }
         let offset = self.cursor;
@@ -2049,9 +2047,13 @@ struct PendingSec<'a> {
 }
 
 impl<'a> PendingSec<'a> {
-    #[expect(clippy::cast_possible_truncation, reason = "POD element size is at most a few bytes")]
     fn from_slice<T: Pod>(kind: SectionKind, slice: &'a [T]) -> Self {
-        Self { kind, elem_size: std::mem::size_of::<T>() as u32, elem_len: slice.len() as u64, bytes: as_bytes(slice) }
+        Self {
+            kind,
+            elem_size: u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX),
+            elem_len: slice.len() as u64,
+            bytes: as_bytes(slice),
+        }
     }
 }
 

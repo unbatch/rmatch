@@ -84,14 +84,13 @@ fn jaro_slice<T: PartialEq>(a: &[T], b: &[T]) -> f64 {
 
 /// Jaro-Winkler similarity in `[0.0, 1.0]` with standard prefix scaling `p = 0.1` (up to 4 chars).
 #[must_use]
-#[expect(clippy::cast_precision_loss, reason = "prefix length is bounded by 4")]
 pub fn jaro_winkler(a: &str, b: &str) -> f64 {
     let j = jaro(a, b);
     if j <= 0.7 {
         return j;
     }
-    let prefix = a.chars().zip(b.chars()).take(4).take_while(|(ca, cb)| ca == cb).count();
-    (j + 0.1 * prefix as f64 * (1.0 - j)).min(1.0)
+    let prefix = u8::try_from(a.chars().zip(b.chars()).take(4).take_while(|(ca, cb)| ca == cb).count()).unwrap_or(4);
+    (j + 0.1 * f64::from(prefix) * (1.0 - j)).min(1.0)
 }
 
 /// Optimal String Alignment (restricted Damerau-Levenshtein) edit distance.
