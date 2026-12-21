@@ -30,6 +30,7 @@ __all__ = [
     "link",
     "normalize_text",
     "train",
+    "validate_id",
     "validate_iin_bin",
     "__version__",
 ]
@@ -818,9 +819,32 @@ class Index:
     def get_cluster(self, cluster_id: int) -> dict[str, Any]:
         return json.loads(self._require_open().get_cluster_json(int(cluster_id)))
 
+    def match_arrow_stream(
+        self,
+        table: Any,
+        *,
+        top_k: int = 10,
+        min_probability: float = 0.5,
+        group_by_cluster: bool = False,
+    ) -> Any:
+        """Match an Arrow-compatible query table against this index via zero-copy Arrow C Stream."""
+        cap = _to_arrow_stream_capsule(table)
+        out_cap = self._require_open().match_arrow_stream(
+            cap,
+            top_k=top_k,
+            min_probability=min_probability,
+            group_by_cluster=group_by_cluster,
+        )
+        return _capsule_to_arrow_output(out_cap)
+
 
 def normalize_text(mode: str, text: str) -> str:
     return str(_rmatch.normalize_text(mode, text))
+
+
+def validate_id(kind: str, text: str) -> bool:
+    """Validate a regional/financial identifier (`kz_iin_bin`, `ru_inn`, `ru_ogrn`, `ua_edrpou`, `ua_rnokpp`, `eu_vat`, `lei`, `iban`, `bic`)."""
+    return bool(_rmatch.validate_id(kind, text))
 
 
 def validate_iin_bin(text: str) -> dict[str, Any]:

@@ -45,6 +45,7 @@
 
 pub mod blocking;
 pub mod cluster;
+pub mod delta;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub mod external;
 pub mod hash;
@@ -57,3 +58,6 @@ pub mod rgraph_export;
 pub mod scoring;
 pub mod similarity;
 pub mod storage;
+pub mod transliterate;
+pub mod validators;
+pub mod vector;

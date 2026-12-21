@@ -608,6 +608,8 @@ pub fn append_record_batch(
     let view_utf8_cols: Vec<Option<&StringViewArray>> =
         (0..n_cols).map(|c| batch.column(c).as_any().downcast_ref::<StringViewArray>()).collect();
 
+    ingest_arrow_vector_columns(table, batch, &batch_col_names, base_idx, n_rows);
+
     for r in 0..n_rows {
         // Populate Cow scratch only for non-UTF8 columns (Dictionary/Bool still borrow zero-copy!)
         for (c, &t_idx) in table_col_indices.iter().enumerate() {
@@ -649,6 +651,135 @@ pub fn append_record_batch(
         }
     }
     Ok(())
+}
+
+fn ingest_arrow_vector_columns(
+    table: &mut RecordTable,
+    batch: &RecordBatch,
+    batch_col_names: &[String],
+    base_idx: usize,
+    n_rows: usize,
+) {
+    for (c, col_name) in batch_col_names.iter().enumerate() {
+        let Some(fsl) = batch.column(c).as_any().downcast_ref::<FixedSizeListArray>() else {
+            continue;
+        };
+        if !matches!(fsl.value_type(), DataType::Float32 | DataType::Float64) {
+            continue;
+        }
+        let dim = usize::try_from(fsl.value_length()).unwrap_or(0);
+        if dim == 0 || dim > rmatch_core::vector::MAX_VECTOR_DIM {
+            continue;
+        }
+        let mut vcol = table.vector_column(col_name).cloned().unwrap_or_else(|| {
+            let mut vc =
+                rmatch_core::vector::VectorColumn::try_with_capacity(dim, base_idx + n_rows).unwrap_or_default();
+            for _ in 0..base_idx {
+                vc.push_slice(None);
+            }
+            vc
+        });
+        for r in 0..n_rows {
+            if fsl.is_null(r) {
+                vcol.push_slice(None);
+                continue;
+            }
+            let arr = fsl.value(r);
+            if let Some(f32_arr) = arr.as_any().downcast_ref::<Float32Array>() {
+                if f32_arr.null_count() == 0 {
+                    vcol.push_slice(Some(f32_arr.values()));
+                } else {
+                    vcol.push_slice(None);
+                }
+            } else if let Some(f64_arr) = arr.as_any().downcast_ref::<Float64Array>() {
+                if f64_arr.null_count() == 0 {
+                    vcol.push_f64_slice(Some(f64_arr.values()));
+                } else {
+                    vcol.push_slice(None);
+                }
+            } else {
+                vcol.push_slice(None);
+            }
+        }
+        table.set_vector_column(col_name.clone(), vcol);
+    }
+}
+
+/// Write incremental cluster delta reconciliation events (`NEW`, `UNCHANGED`, `MERGE`, `SPLIT`)
+/// to JSONL or Parquet format (auto-detected from `path` extension).
+///
+/// # Errors
+///
+/// Returns an I/O error if parent directories or the file cannot be created/written, or
+/// [`ErrorKind::InvalidData`] if serialization/Parquet encoding fails.
+pub fn write_delta_events(path: &Path, events: &[rmatch_core::delta::DeltaEvent]) -> io::Result<()> {
+    ensure_parent_dir(path)?;
+    match DataFormat::from_path(path) {
+        DataFormat::Parquet => {
+            let kinds: Vec<&str> = events
+                .iter()
+                .map(|e| match e.kind {
+                    rmatch_core::delta::DeltaEventKind::New => "NEW",
+                    rmatch_core::delta::DeltaEventKind::Unchanged => "UNCHANGED",
+                    rmatch_core::delta::DeltaEventKind::Merge => "MERGE",
+                    rmatch_core::delta::DeltaEventKind::Split => "SPLIT",
+                })
+                .collect();
+            let entity_ids: Vec<u64> = events.iter().map(|e| e.entity_id).collect();
+            let cluster_ids: Vec<Option<u32>> = events.iter().map(|e| e.cluster_id).collect();
+            let prev_ids_json: Vec<String> = events
+                .iter()
+                .map(|e| serde_json::to_string(&e.previous_entity_ids).unwrap_or_else(|_| "[]".to_string()))
+                .collect();
+            let res_ids_json: Vec<String> = events
+                .iter()
+                .map(|e| serde_json::to_string(&e.resulting_entity_ids).unwrap_or_else(|_| "[]".to_string()))
+                .collect();
+            let member_counts: Vec<u32> = events.iter().map(|e| e.member_count).collect();
+            let added_counts: Vec<u32> = events.iter().map(|e| e.added_members).collect();
+            let removed_counts: Vec<u32> = events.iter().map(|e| e.removed_members).collect();
+
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("event", DataType::Utf8, false),
+                Field::new("entity_id", DataType::UInt64, false),
+                Field::new("cluster_id", DataType::UInt32, true),
+                Field::new("previous_entity_ids", DataType::Utf8, false),
+                Field::new("resulting_entity_ids", DataType::Utf8, false),
+                Field::new("member_count", DataType::UInt32, false),
+                Field::new("added_members", DataType::UInt32, false),
+                Field::new("removed_members", DataType::UInt32, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(kinds)),
+                    Arc::new(UInt64Array::from(entity_ids)),
+                    Arc::new(UInt32Array::from(cluster_ids)),
+                    Arc::new(StringArray::from(prev_ids_json)),
+                    Arc::new(StringArray::from(res_ids_json)),
+                    Arc::new(UInt32Array::from(member_counts)),
+                    Arc::new(UInt32Array::from(added_counts)),
+                    Arc::new(UInt32Array::from(removed_counts)),
+                ],
+            )
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("delta parquet batch: {e}")))?;
+
+            let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::default())).build();
+            let file = File::create(path)?;
+            let mut writer = ArrowWriter::try_new(file, schema, Some(props))
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("delta parquet writer: {e}")))?;
+            writer
+                .write(&batch)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("delta parquet write: {e}")))?;
+            writer.close().map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("delta parquet close: {e}")))?;
+            Ok(())
+        }
+        DataFormat::Jsonl | DataFormat::Csv | DataFormat::Tsv => {
+            let mut w = BufWriter::new(File::create(path)?);
+            rmatch_core::delta::write_delta_events_jsonl(events, &mut w)?;
+            w.flush()
+        }
+    }
 }
 
 /// Write cluster assignments (`record_id,record_key,source,cluster_id,cluster_size,cluster_confidence`)
@@ -2343,6 +2474,7 @@ mod tests {
                 memory_budget_mb: 16,
                 spill_dir: Some(tmp.clone()),
                 threads: Some(2),
+                force_sharded_cluster: false,
             },
         )
         .expect("ext res");

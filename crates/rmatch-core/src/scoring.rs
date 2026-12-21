@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::blocking::BlockingConfig;
 use crate::hash::{FastMap, fnv1a_64, splitmix64};
 use crate::model::{ComparatorKind, ComparisonLevel, ComparisonRule, LinkMode, ModelSpec};
-use crate::normalize::{normalize_value_cow, validate_iin_bin};
+use crate::normalize::normalize_value_cow;
 use crate::similarity::{
     alias_best_match, cosine_trigrams, damerau_levenshtein_sim, date_abs_diff_days, geo_haversine_km, jaccard_tokens,
     jaro, jaro_winkler, monge_elkan, numeric_abs_diff, relative_numeric_diff,
@@ -33,8 +33,11 @@ pub struct NormalizedColumns {
     pub cols: Vec<StringColumn>,
     /// `(column_name, normalizer)` pairs parallel to `cols` so blocking rules can reuse already-normalized columns in O(1).
     pub specs: Vec<(String, crate::normalize::NormalizeMode)>,
-    /// 1-bit validity bitsets (`u64` words) for `ComparatorKind::IinBin` comparisons (empty for other comparators).
+    /// 1-bit validity bitsets (`u64` words) for validated ID comparisons (`IinBin`, `RuInn`, `RuOgrn`,
+    /// `UaEdrpou`, `UaRnokpp`, `EuVat`, `Lei`, `Iban`, `Bic`; empty for other comparators).
     pub valid_iin_bits: Vec<Vec<u64>>,
+    /// Optional L2-normalized dense vector columns parallel to `model.comparisons` (populated for `CosineVector`).
+    pub vector_cols: Vec<Option<crate::vector::VectorColumn>>,
     /// Per-comparison reference to normalized `swap_column` (if configured).
     pub swap_refs: Vec<SwapColRef>,
     /// Additional normalized columns needed solely for `swap_column` references not matching an existing `(column, normalizer)`.
@@ -52,16 +55,37 @@ fn get_bit(bits: &[u64], idx: usize) -> bool {
     word < bits.len() && (bits[word] & (1u64 << (idx & 63))) != 0
 }
 
-fn build_valid_iin_bitset(col: &StringColumn) -> Vec<u64> {
+fn build_valid_id_bitset(col: &StringColumn, kind: crate::validators::ValidatedIdKind) -> Vec<u64> {
     let n = col.len();
     let mut bits = vec![0u64; n.div_ceil(64)];
     for r in 0..n {
         let v = col.get(r);
-        if !v.is_empty() && validate_iin_bin(v).is_some() {
+        if !v.is_empty() && crate::validators::validate_id(kind, v) {
             set_bit(&mut bits, r);
         }
     }
     bits
+}
+
+fn build_vector_col_from_table(table: &RecordTable, col_name: &str) -> crate::vector::VectorColumn {
+    if let Some(existing) = table.vector_column(col_name)
+        && existing.len() == table.len()
+    {
+        return existing.clone();
+    }
+    let mut vcol = crate::vector::VectorColumn::default();
+    let Some(ci) = table.column_index(col_name) else {
+        for _ in 0..table.len() {
+            vcol.push_str("");
+        }
+        return vcol;
+    };
+    #[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
+    for r in 0..table.len() {
+        let raw = table.get(RecordId(r as u32), ci);
+        vcol.push_str(raw);
+    }
+    vcol
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "RecordTable row indices fit in u32 RecordId")]
@@ -131,13 +155,19 @@ impl NormalizedColumns {
             model.comparisons.iter().map(|r| (r.column.clone(), r.normalizer)).collect();
         let mut cols = Vec::with_capacity(model.comparisons.len());
         let mut valid_iin_bits = Vec::with_capacity(model.comparisons.len());
+        let mut vector_cols = Vec::with_capacity(model.comparisons.len());
 
         for rule in &model.comparisons {
             let col = build_single_norm_col(table, &rule.column, rule.normalizer);
-            if rule.comparator == ComparatorKind::IinBin {
-                valid_iin_bits.push(build_valid_iin_bitset(&col));
+            if let Some(kind) = rule.comparator.validated_id_kind() {
+                valid_iin_bits.push(build_valid_id_bitset(&col, kind));
             } else {
                 valid_iin_bits.push(Vec::new());
+            }
+            if rule.comparator == ComparatorKind::CosineVector {
+                vector_cols.push(Some(build_vector_col_from_table(table, &rule.column)));
+            } else {
+                vector_cols.push(None);
             }
             cols.push(col);
         }
@@ -164,7 +194,21 @@ impl NormalizedColumns {
             }
         }
 
-        Self { cols, specs, valid_iin_bits, swap_refs, extra_swap_cols }
+        Self { cols, specs, valid_iin_bits, vector_cols, swap_refs, extra_swap_cols }
+    }
+
+    /// Return the pre-normalized dense [`crate::vector::VectorColumn`] for a `CosineVector` comparison, if any.
+    #[must_use]
+    #[inline]
+    pub fn vector_col(&self, comp_idx: usize) -> Option<&crate::vector::VectorColumn> {
+        self.vector_cols.get(comp_idx)?.as_ref()
+    }
+
+    /// Evaluate dense cosine similarity between two rows for a `CosineVector` comparison.
+    #[must_use]
+    #[inline]
+    pub fn cosine_pair(&self, comp_idx: usize, left: RecordId, right: RecordId) -> Option<f64> {
+        self.vector_col(comp_idx)?.cosine_rows(left.as_usize(), right.as_usize()).map(f64::from)
     }
 
     #[must_use]
@@ -480,28 +524,21 @@ pub fn evaluate_comparison(rule: &ComparisonRule, a: &str, b: &str) -> LevelEval
         return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None };
     }
 
+    if let Some(kind) = rule.comparator.validated_id_kind() {
+        return eval_validated_id(kind, rule, a, b);
+    }
+
     match rule.comparator {
-        ComparatorKind::IinBin => {
-            let va = validate_iin_bin(a);
-            let vb = validate_iin_bin(b);
-            if let (Some(ia), Some(ib)) = (va, vb) {
-                if ia.normalized == ib.normalized {
-                    return pick_sim_level(&rule.levels, 1.0);
-                }
-                if rule.cannot_link_on_mismatch {
-                    return LevelEval {
-                        level_idx: Some(rule.levels.len() - 1),
-                        metric: Some(0.0),
-                        vetoed: true,
-                        veto_tag: Some("conflicting_valid_iin_bin"),
-                    };
-                }
-                return pick_sim_level(&rule.levels, 0.0);
-            }
-            // If at least one value fails IIN/BIN validation (e.g., dummy "000000000000" or "111111111111"),
-            // never award an exact-valid match and never falsely veto: treat as null/unparseable.
-            LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None }
-        }
+        ComparatorKind::IinBin
+        | ComparatorKind::RuInn
+        | ComparatorKind::RuOgrn
+        | ComparatorKind::UaEdrpou
+        | ComparatorKind::UaRnokpp
+        | ComparatorKind::EuVat
+        | ComparatorKind::Lei
+        | ComparatorKind::Iban
+        | ComparatorKind::Bic => unreachable!("handled above by validated_id_kind()"),
+        ComparatorKind::CosineVector => eval_cosine_vector_str(rule, a, b),
         ComparatorKind::Exact => {
             if a == b {
                 pick_sim_level(&rule.levels, 1.0)
@@ -558,21 +595,25 @@ pub fn evaluate_comparison_ext(
     swap_a: Option<&str>,
     swap_b: Option<&str>,
 ) -> LevelEval {
-    if rule.comparator == ComparatorKind::IinBin
+    if let Some(kind) = rule.comparator.validated_id_kind()
         && let (Some(va), Some(vb)) = (valid_iin_a, valid_iin_b)
     {
         if !va || !vb {
             return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None };
         }
-        let same = if a.len() == 12
+        let same = if kind == crate::validators::ValidatedIdKind::KzIinBin
+            && a.len() == 12
             && b.len() == 12
             && a.bytes().all(|x| x.is_ascii_digit())
             && b.bytes().all(|x| x.is_ascii_digit())
         {
             a == b
         } else {
-            match (validate_iin_bin(a), validate_iin_bin(b)) {
-                (Some(ia), Some(ib)) => ia.normalized == ib.normalized,
+            match (
+                crate::validators::normalize_and_validate_id(kind, a),
+                crate::validators::normalize_and_validate_id(kind, b),
+            ) {
+                (Some(ca), Some(cb)) => ca == cb,
                 _ => return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None },
             }
         };
@@ -580,11 +621,16 @@ pub fn evaluate_comparison_ext(
             return pick_sim_level(&rule.levels, 1.0);
         }
         if rule.cannot_link_on_mismatch {
+            let tag = if kind == crate::validators::ValidatedIdKind::KzIinBin {
+                "conflicting_valid_iin_bin"
+            } else {
+                "conflicting_valid_id"
+            };
             return LevelEval {
                 level_idx: Some(rule.levels.len() - 1),
                 metric: Some(0.0),
                 vetoed: true,
-                veto_tag: Some("conflicting_valid_iin_bin"),
+                veto_tag: Some(tag),
             };
         }
         return pick_sim_level(&rule.levels, 0.0);
@@ -592,7 +638,8 @@ pub fn evaluate_comparison_ext(
 
     if let (Some(sa), Some(sb)) = (swap_a, swap_b)
         && !rule.comparator.is_distance()
-        && rule.comparator != ComparatorKind::IinBin
+        && rule.comparator.validated_id_kind().is_none()
+        && rule.comparator != ComparatorKind::CosineVector
     {
         let direct_sim =
             if !a.is_empty() && !b.is_empty() { Some(compute_similarity_metric(rule, a, b)) } else { None };
@@ -658,7 +705,69 @@ fn compute_similarity_metric(rule: &ComparisonRule, a: &str, b: &str) -> f64 {
         | ComparatorKind::RelativeNumericTolerance
         | ComparatorKind::DateToleranceDays
         | ComparatorKind::GeoHaversineKm
-        | ComparatorKind::IinBin => 0.0,
+        | ComparatorKind::IinBin
+        | ComparatorKind::RuInn
+        | ComparatorKind::RuOgrn
+        | ComparatorKind::UaEdrpou
+        | ComparatorKind::UaRnokpp
+        | ComparatorKind::EuVat
+        | ComparatorKind::Lei
+        | ComparatorKind::Iban
+        | ComparatorKind::Bic
+        | ComparatorKind::CosineVector => 0.0,
+    }
+}
+
+fn eval_validated_id(kind: crate::validators::ValidatedIdKind, rule: &ComparisonRule, a: &str, b: &str) -> LevelEval {
+    if let (Some(ca), Some(cb)) =
+        (crate::validators::normalize_and_validate_id(kind, a), crate::validators::normalize_and_validate_id(kind, b))
+    {
+        if ca == cb {
+            return pick_sim_level(&rule.levels, 1.0);
+        }
+        if rule.cannot_link_on_mismatch {
+            let tag = if kind == crate::validators::ValidatedIdKind::KzIinBin {
+                "conflicting_valid_iin_bin"
+            } else {
+                "conflicting_valid_id"
+            };
+            return LevelEval {
+                level_idx: Some(rule.levels.len() - 1),
+                metric: Some(0.0),
+                vetoed: true,
+                veto_tag: Some(tag),
+            };
+        }
+        return pick_sim_level(&rule.levels, 0.0);
+    }
+    LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None }
+}
+
+fn eval_cosine_vector_str(rule: &ComparisonRule, a: &str, b: &str) -> LevelEval {
+    let Some(va) = crate::vector::parse_vector_str(a, None) else {
+        return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None };
+    };
+    let Some(vb) = crate::vector::parse_vector_str(b, Some(va.len())) else {
+        return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None };
+    };
+    let mut ua = vec![0.0_f32; va.len()];
+    let mut ub = vec![0.0_f32; vb.len()];
+    if !crate::vector::normalize_unit_f32(&va, &mut ua) || !crate::vector::normalize_unit_f32(&vb, &mut ub) {
+        return LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None };
+    }
+    match crate::vector::cosine_unit_f32(&ua, &ub) {
+        Some(sim) => pick_sim_level(&rule.levels, f64::from(sim)),
+        None => LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None },
+    }
+}
+
+/// Evaluate a precomputed cosine similarity score against a `CosineVector` rule's levels.
+#[must_use]
+#[inline]
+pub fn evaluate_cosine_similarity(rule: &ComparisonRule, sim: Option<f64>) -> LevelEval {
+    match sim {
+        Some(s) if s.is_finite() => pick_sim_level(&rule.levels, s.clamp(-1.0, 1.0)),
+        _ => LevelEval { level_idx: None, metric: None, vetoed: false, veto_tag: None },
     }
 }
 
@@ -862,15 +971,19 @@ impl CompiledScorer {
             }
             let a = norm_cols.get(idx, left);
             let b = norm_cols.get(idx, right);
-            let ev = evaluate_comparison_ext(
-                rule,
-                a,
-                b,
-                norm_cols.is_valid_iin(idx, left),
-                norm_cols.is_valid_iin(idx, right),
-                norm_cols.get_swap(idx, left),
-                norm_cols.get_swap(idx, right),
-            );
+            let ev = if rule.comparator == ComparatorKind::CosineVector && norm_cols.vector_col(idx).is_some() {
+                evaluate_cosine_similarity(rule, norm_cols.cosine_pair(idx, left, right))
+            } else {
+                evaluate_comparison_ext(
+                    rule,
+                    a,
+                    b,
+                    norm_cols.is_valid_iin(idx, left),
+                    norm_cols.is_valid_iin(idx, right),
+                    norm_cols.get_swap(idx, left),
+                    norm_cols.get_swap(idx, right),
+                )
+            };
             if ev.vetoed {
                 vetoed = true;
                 break;
@@ -921,15 +1034,19 @@ impl CompiledScorer {
         for (idx, rule) in model.comparisons.iter().enumerate() {
             let a = norm_cols.get(idx, left);
             let b = norm_cols.get(idx, right);
-            let ev = evaluate_comparison_ext(
-                rule,
-                a,
-                b,
-                norm_cols.is_valid_iin(idx, left),
-                norm_cols.is_valid_iin(idx, right),
-                norm_cols.get_swap(idx, left),
-                norm_cols.get_swap(idx, right),
-            );
+            let ev = if rule.comparator == ComparatorKind::CosineVector && norm_cols.vector_col(idx).is_some() {
+                evaluate_cosine_similarity(rule, norm_cols.cosine_pair(idx, left, right))
+            } else {
+                evaluate_comparison_ext(
+                    rule,
+                    a,
+                    b,
+                    norm_cols.is_valid_iin(idx, left),
+                    norm_cols.is_valid_iin(idx, right),
+                    norm_cols.get_swap(idx, left),
+                    norm_cols.get_swap(idx, right),
+                )
+            };
             if ev.vetoed {
                 vetoed = true;
                 break;

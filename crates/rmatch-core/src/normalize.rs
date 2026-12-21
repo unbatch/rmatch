@@ -36,6 +36,16 @@ pub enum NormalizeMode {
     IdAlnum,
     /// Multi-valued alias list normalization (folds each `|`-separated or JSON array alias via `KzRuLat`).
     AliasKzRuLat,
+    /// Extract ASCII digits only (INN, OGRN, EDRPOU, RNOKPP, numeric codes).
+    Digits,
+    /// Zero-dependency Arabic/Persian/Urdu script to canonical Latin folding.
+    ArabicLat,
+    /// Zero-dependency monotonic & polytonic Greek (ISO 843) to canonical Latin folding.
+    GreekLat,
+    /// CJK / universal Unicode to ASCII transliteration (requires `--features transliterate`).
+    CjkLat,
+    /// Universal Unicode to ASCII transliteration (requires `--features transliterate`).
+    UnicodeTranslit,
 }
 
 /// Entity kind inferred from a valid Kazakhstan 12-digit IIN/BIN.
@@ -117,6 +127,21 @@ pub fn normalize_value_cow(input: &str, mode: NormalizeMode) -> Cow<'_, str> {
             }
         }
         NormalizeMode::AliasKzRuLat => Cow::Owned(normalize_aliases_kz_ru_lat(trimmed)),
+        NormalizeMode::Digits => {
+            if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                Cow::Borrowed(trimmed)
+            } else {
+                Cow::Owned(trimmed.chars().filter(char::is_ascii_digit).collect())
+            }
+        }
+        NormalizeMode::ArabicLat => Cow::Owned(crate::transliterate::normalize_arabic_lat(trimmed)),
+        NormalizeMode::GreekLat => Cow::Owned(crate::transliterate::normalize_greek_lat(trimmed)),
+        NormalizeMode::CjkLat | NormalizeMode::UnicodeTranslit => {
+            match crate::transliterate::normalize_unicode_translit(trimmed) {
+                Ok(s) => Cow::Owned(s),
+                Err(_) => Cow::Owned(ascii_fold(trimmed)),
+            }
+        }
     }
 }
 

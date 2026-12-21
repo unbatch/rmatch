@@ -487,22 +487,31 @@ pub(crate) fn compute_refined_cluster_confidences(
         }
     }
 
-    let mut sums = vec![0.0f64; m];
-    let mut cnts = vec![0u32; m];
+    let mut per_cluster_edges: Vec<Vec<(u32, u32, f32)>> = vec![Vec::new(); m];
     for (&(u, v), &w) in edge_weights {
         if let (Some(&cu), Some(&cv)) = (rec_to_cidx.get(&u), rec_to_cidx.get(&v))
             && cu == cv
         {
-            sums[cu as usize] += f64::from(w);
-            cnts[cu as usize] += 1;
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            per_cluster_edges[cu as usize].push((lo, hi, w));
         }
     }
 
     let fallback = (fallback_threshold as f32).clamp(0.0, 1.0);
     for (cidx, members) in refined_clusters.iter().enumerate() {
         if members.len() > 1 {
-            let c = cnts[cidx];
-            confs[cidx] = if c > 0 { ((sums[cidx] / f64::from(c)) as f32).clamp(0.0, 1.0) } else { fallback };
+            let edges = &mut per_cluster_edges[cidx];
+            if edges.is_empty() {
+                confs[cidx] = fallback;
+            } else {
+                edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
+                let mut sum = 0.0f64;
+                for &(_, _, w) in edges.iter() {
+                    sum += f64::from(w);
+                }
+                let cnt = u32::try_from(edges.len()).unwrap_or(u32::MAX);
+                confs[cidx] = ((sum / f64::from(cnt)) as f32).clamp(0.0, 1.0);
+            }
         }
     }
     confs
@@ -1154,6 +1163,9 @@ fn refine_large_component_sparse(
         adj[u].push((v, w));
         adj[v].push((u, w));
     }
+    for list in &mut adj {
+        list.sort_unstable_by_key(|&(v, _)| v);
+    }
 
     let mut cl_adj: Vec<Vec<usize>> = vec![Vec::new(); k];
     for &(i, j) in local_cl {
@@ -1301,6 +1313,7 @@ fn refine_large_component_sparse(
                     (w, inc)
                 });
         }
+        touched.sort_unstable();
         let mut best_c = None;
         let mut best_gain = 0.0_f64;
         for &cid in &touched {
@@ -1361,6 +1374,7 @@ fn refine_large_component_sparse(
             let (cur_w, cur_pen) = edge_sum_by_c.get(&cur_c).copied().unwrap_or((0.0, 0));
             let cur_gain = eval_gain_for(u, cur_c, cur_w, cur_pen, true, &cluster_sizes, &cluster_src_counts);
 
+            touched.sort_unstable();
             let mut best_target: Option<usize> = None;
             let mut best_delta = 1e-9_f64;
             if cluster_sizes[cur_c] > 1 && (0.0 - cur_gain) > best_delta {

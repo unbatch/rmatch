@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::array::{ArrayRef, BooleanArray, Float32Array, StringArray, UInt32Array};
+use arrow_array::array::{ArrayRef, BooleanArray, Float32Array, Float64Array, StringArray, UInt32Array};
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema};
@@ -400,6 +400,140 @@ impl NativeIndex {
             .ok_or_else(|| PyValueError::new_err(format!("cluster {cluster_id} not found")))?;
         serde_json::to_string(&view).map_err(|e| PyValueError::new_err(e.to_string()))
     }
+
+    #[pyo3(signature = (stream_capsule, top_k = 10, min_probability = 0.5, group_by_cluster = false))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel Arrow C Stream batch matcher builds the 12-column hits RecordBatch"
+    )]
+    fn match_arrow_stream<'py>(
+        &self,
+        py: Python<'py>,
+        stream_capsule: &Bound<'py, PyCapsule>,
+        top_k: usize,
+        min_probability: f64,
+        group_by_cluster: bool,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        if !min_probability.is_finite() || !(0.0..=1.0).contains(&min_probability) {
+            return Err(PyValueError::new_err("min_probability must be finite and in [0.0, 1.0]"));
+        }
+        let query_table = ingest_arrow_capsule(stream_capsule, "query", self.inner.model.id_column.as_deref())?;
+        let idx = Arc::clone(&self.inner);
+        let k = top_k.min(10_000);
+        let min_p = min_probability;
+
+        let batch = py
+            .detach(move || -> Result<RecordBatch, String> {
+                let n = query_table.len();
+                let mut queries: Vec<(u32, String, HashMap<String, String>)> = Vec::with_capacity(n);
+                for r in 0..n {
+                    let r_u32 = u32::try_from(r).map_err(|_| "query row index exceeds u32::MAX".to_string())?;
+                    let rid = RecordId(r_u32);
+                    queries.push((r_u32, query_table.record_key(rid).to_string(), query_table.row_map(rid)));
+                }
+                let responses: Vec<MatchResponse> = if queries.len() < 16 {
+                    queries
+                        .iter()
+                        .map(|(_, _, qmap)| idx.match_record_grouped(qmap, k, min_p, group_by_cluster))
+                        .collect()
+                } else {
+                    let threads =
+                        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(queries.len());
+                    let chunk_size = queries.len().div_ceil(threads);
+                    let mut out: Vec<Vec<MatchResponse>> = vec![Vec::new(); threads];
+                    std::thread::scope(|s| {
+                        for (t_idx, slot) in out.iter_mut().enumerate() {
+                            let start = t_idx * chunk_size;
+                            if start >= queries.len() {
+                                continue;
+                            }
+                            let end = (start + chunk_size).min(queries.len());
+                            let slice = &queries[start..end];
+                            let idx_ref = &idx;
+                            s.spawn(move || {
+                                *slot = slice
+                                    .iter()
+                                    .map(|(_, _, qmap)| idx_ref.match_record_grouped(qmap, k, min_p, group_by_cluster))
+                                    .collect();
+                            });
+                        }
+                    });
+                    out.into_iter().flatten().collect()
+                };
+
+                let mut query_idx: Vec<u32> = Vec::new();
+                let mut query_key: Vec<&str> = Vec::new();
+                let mut rank: Vec<u32> = Vec::new();
+                let mut record_id: Vec<u32> = Vec::new();
+                let mut record_key: Vec<String> = Vec::new();
+                let mut source: Vec<String> = Vec::new();
+                let mut cluster_id: Vec<u32> = Vec::new();
+                let mut cluster_size: Vec<u32> = Vec::new();
+                let mut cluster_confidence: Vec<f32> = Vec::new();
+                let mut match_weight: Vec<f64> = Vec::new();
+                let mut match_probability: Vec<f64> = Vec::new();
+                let mut decision: Vec<&str> = Vec::new();
+
+                for ((qi, qk, _), resp) in queries.iter().zip(responses) {
+                    for (r_idx, hit) in resp.hits.into_iter().enumerate() {
+                        query_idx.push(*qi);
+                        query_key.push(qk.as_str());
+                        rank.push(u32::try_from(r_idx).unwrap_or(u32::MAX));
+                        record_id.push(hit.record_id);
+                        record_key.push(hit.record_key);
+                        source.push(hit.source);
+                        cluster_id.push(hit.cluster_id);
+                        cluster_size.push(u32::try_from(hit.cluster_size).unwrap_or(u32::MAX));
+                        cluster_confidence.push(hit.cluster_confidence);
+                        match_weight.push(hit.match_weight);
+                        match_probability.push(hit.match_probability);
+                        decision.push(match hit.decision {
+                            rmatch_core::scoring::MatchDecision::Match => "match",
+                            rmatch_core::scoring::MatchDecision::PossibleMatch => "possible_match",
+                            rmatch_core::scoring::MatchDecision::NonMatch => "non_match",
+                            rmatch_core::scoring::MatchDecision::Vetoed => "vetoed",
+                        });
+                    }
+                }
+
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("query_idx", DataType::UInt32, false),
+                    Field::new("query_key", DataType::Utf8, false),
+                    Field::new("rank", DataType::UInt32, false),
+                    Field::new("record_id", DataType::UInt32, false),
+                    Field::new("record_key", DataType::Utf8, false),
+                    Field::new("source", DataType::Utf8, false),
+                    Field::new("cluster_id", DataType::UInt32, false),
+                    Field::new("cluster_size", DataType::UInt32, false),
+                    Field::new("cluster_confidence", DataType::Float32, false),
+                    Field::new("match_weight", DataType::Float64, false),
+                    Field::new("match_probability", DataType::Float64, false),
+                    Field::new("decision", DataType::Utf8, false),
+                ]));
+                let rk_refs: Vec<&str> = record_key.iter().map(String::as_str).collect();
+                let src_refs: Vec<&str> = source.iter().map(String::as_str).collect();
+                RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(UInt32Array::from(query_idx)),
+                        Arc::new(StringArray::from(query_key)),
+                        Arc::new(UInt32Array::from(rank)),
+                        Arc::new(UInt32Array::from(record_id)),
+                        Arc::new(StringArray::from(rk_refs)),
+                        Arc::new(StringArray::from(src_refs)),
+                        Arc::new(UInt32Array::from(cluster_id)),
+                        Arc::new(UInt32Array::from(cluster_size)),
+                        Arc::new(Float32Array::from(cluster_confidence)),
+                        Arc::new(Float64Array::from(match_weight)),
+                        Arc::new(Float64Array::from(match_probability)),
+                        Arc::new(StringArray::from(decision)),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+            })
+            .map_err(PyValueError::new_err)?;
+        batch_to_arrow_capsule(py, batch)
+    }
 }
 
 /// Deduplicate an Arrow C Stream `PyCapsule` and return `(clusters_capsule, pairs_capsule, golden_capsule, summary_json)`.
@@ -792,9 +926,32 @@ fn normalize_text(mode: &str, input: &str) -> PyResult<String> {
         "email" => NormalizeMode::Email,
         "id_alnum" => NormalizeMode::IdAlnum,
         "alias_kz_ru_lat" => NormalizeMode::AliasKzRuLat,
+        "digits" => NormalizeMode::Digits,
+        "arabic_lat" => NormalizeMode::ArabicLat,
+        "greek_lat" => NormalizeMode::GreekLat,
+        "cjk_lat" => NormalizeMode::CjkLat,
+        "unicode_translit" => NormalizeMode::UnicodeTranslit,
         other => return Err(PyValueError::new_err(format!("unknown normalize mode '{other}'"))),
     };
     Ok(normalize_value(input, m))
+}
+
+#[pyfunction]
+fn validate_id(kind: &str, input: &str) -> PyResult<bool> {
+    use rmatch_core::validators::ValidatedIdKind;
+    let k = match kind.trim().to_ascii_lowercase().as_str() {
+        "kz_iin_bin" | "iin_bin" | "iin" | "bin" => ValidatedIdKind::KzIinBin,
+        "ru_inn" | "inn" => ValidatedIdKind::RuInn,
+        "ru_ogrn" | "ogrn" | "ogrnip" => ValidatedIdKind::RuOgrn,
+        "ua_edrpou" | "edrpou" => ValidatedIdKind::UaEdrpou,
+        "ua_rnokpp" | "rnokpp" => ValidatedIdKind::UaRnokpp,
+        "eu_vat" | "vat" => ValidatedIdKind::EuVat,
+        "lei" => ValidatedIdKind::Lei,
+        "iban" => ValidatedIdKind::Iban,
+        "bic" | "swift" => ValidatedIdKind::Bic,
+        other => return Err(PyValueError::new_err(format!("unknown validator kind '{other}'"))),
+    };
+    Ok(rmatch_core::validators::validate_id(k, input))
 }
 
 #[pyfunction]
@@ -818,6 +975,7 @@ fn rmatch_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(model_toml_to_json, m)?)?;
     m.add_function(wrap_pyfunction!(model_diagnostics, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_text, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_id, m)?)?;
     m.add_function(wrap_pyfunction!(validate_iin_bin_json, m)?)?;
     Ok(())
 }

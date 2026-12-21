@@ -22,6 +22,10 @@ path = "src/bin/rmatchd.rs"
 name = "rmatch-mcp"
 path = "src/bin/rmatch-mcp.rs"
 
+[features]
+default = []
+enterprise-auth = ["dep:unbatch-auth"]
+
 [dependencies]
 rmatch-core = { workspace = true, features = ["mmap"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
@@ -35,6 +39,9 @@ tokio = { version = "1.45", default-features = false, features = [
     "sync",
     "macros",
 ] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+unbatch-auth = { version = "0.2.0", git = "https://github.com/unbatch/unbatch-auth", tag = "v0.2.0", default-features = false, features = ["local", "oidc", "ldap", "api-tokens", "cef", "redb", "axum"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.45", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util"] }

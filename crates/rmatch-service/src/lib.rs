@@ -2,6 +2,7 @@
 //! embedded Waterfall/Cluster Explorer UI, Prometheus metrics, `OpenAPI` 3.1, atomic hot-reload,
 //! constant-time Bearer token auth, and native MCP endpoint (`POST /mcp`).
 
+pub mod enterprise_auth;
 pub mod mcp;
 
 use std::fmt::{self, Write as _};
@@ -102,6 +103,9 @@ pub struct ServiceConfig {
     pub max_concurrency: Option<usize>,
     #[serde(default = "default_max_batch_size")]
     pub max_batch_size: usize,
+    /// Optional enterprise authentication & SIEM audit configuration (`[auth]`, requires `--features enterprise-auth`).
+    #[serde(default)]
+    pub auth: enterprise_auth::EnterpriseAuthConfig,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -119,6 +123,7 @@ impl fmt::Debug for ServiceConfig {
             .field("allowed_origins", &self.allowed_origins)
             .field("max_concurrency", &self.max_concurrency)
             .field("max_batch_size", &self.max_batch_size)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -146,6 +151,7 @@ impl Default for ServiceConfig {
             allowed_origins: Vec::new(),
             max_concurrency: None,
             max_batch_size: default_max_batch_size(),
+            auth: enterprise_auth::EnterpriseAuthConfig::default(),
         }
     }
 }
@@ -213,12 +219,14 @@ pub struct ServiceOptions {
     pub allowed_origins: Vec<String>,
     pub max_concurrency: Option<usize>,
     pub max_batch_size: usize,
+    #[cfg(feature = "enterprise-auth")]
+    pub enterprise_auth: Option<Arc<enterprise_auth::RmatchAuthRuntime>>,
 }
 
 impl fmt::Debug for ServiceOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServiceOptions")
-            .field("index_path", &self.index_path)
+        let mut s = f.debug_struct("ServiceOptions");
+        s.field("index_path", &self.index_path)
             .field("snapshot_dir", &self.snapshot_dir)
             .field("verify_mode", &self.verify_mode)
             .field("warm_mode", &self.warm_mode)
@@ -227,8 +235,10 @@ impl fmt::Debug for ServiceOptions {
             .field("public_metrics", &self.public_metrics)
             .field("allowed_origins", &self.allowed_origins)
             .field("max_concurrency", &self.max_concurrency)
-            .field("max_batch_size", &self.max_batch_size)
-            .finish()
+            .field("max_batch_size", &self.max_batch_size);
+        #[cfg(feature = "enterprise-auth")]
+        s.field("enterprise_auth", &self.enterprise_auth);
+        s.finish()
     }
 }
 
@@ -245,6 +255,8 @@ impl Default for ServiceOptions {
             allowed_origins: Vec::new(),
             max_concurrency: None,
             max_batch_size: default_max_batch_size(),
+            #[cfg(feature = "enterprise-auth")]
+            enterprise_auth: None,
         }
     }
 }
@@ -610,12 +622,14 @@ pub struct ServiceState {
     batch_pool: Arc<BatchWorkerPool>,
     reload_in_progress: Arc<AtomicBool>,
     pub metrics: Arc<ServiceMetrics>,
+    #[cfg(feature = "enterprise-auth")]
+    pub enterprise_auth: Option<Arc<enterprise_auth::RmatchAuthRuntime>>,
 }
 
 impl fmt::Debug for ServiceState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServiceState")
-            .field("index_path", &self.index_path)
+        let mut s = f.debug_struct("ServiceState");
+        s.field("index_path", &self.index_path)
             .field("snapshot_dir", &self.snapshot_dir)
             .field("verify_mode", &self.verify_mode)
             .field("warm_mode", &self.warm_mode)
@@ -626,8 +640,10 @@ impl fmt::Debug for ServiceState {
             .field("max_batch_size", &self.max_batch_size)
             .field("batch_pool", &self.batch_pool)
             .field("reload_in_progress", &self.reload_in_progress)
-            .field("metrics", &self.metrics)
-            .finish_non_exhaustive()
+            .field("metrics", &self.metrics);
+        #[cfg(feature = "enterprise-auth")]
+        s.field("enterprise_auth", &self.enterprise_auth);
+        s.finish_non_exhaustive()
     }
 }
 
@@ -778,6 +794,8 @@ fn build_router_inner(
         .map(|d| std::fs::canonicalize(&d).unwrap_or(d));
     let allowed_origins =
         Arc::new(opts.allowed_origins.iter().filter_map(|raw| parse_origin(raw.trim())).collect::<Vec<_>>());
+    #[cfg(feature = "enterprise-auth")]
+    let enterprise_auth = opts.enterprise_auth;
     let state = ServiceState {
         index: Arc::new(RwLock::new(index)),
         index_path: Arc::new(RwLock::new(opts.index_path)),
@@ -793,8 +811,10 @@ fn build_router_inner(
         batch_pool: Arc::new(batch_pool),
         reload_in_progress: Arc::new(AtomicBool::new(false)),
         metrics: Arc::new(ServiceMetrics::default()),
+        #[cfg(feature = "enterprise-auth")]
+        enterprise_auth: enterprise_auth.clone(),
     };
-    Router::new()
+    let app = Router::new()
         .route("/", get(handle_explorer))
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
@@ -811,7 +831,10 @@ fn build_router_inner(
         .route("/mcp", post(handle_mcp).layer(DefaultBodyLimit::max(LIMIT_MCP_BYTES)))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_metrics_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), validate_origin_middleware))
-        .with_state(state)
+        .with_state(state);
+    #[cfg(feature = "enterprise-auth")]
+    let app = if let Some(rt) = enterprise_auth { rt.mount_routes(app) } else { app };
+    app
 }
 
 /// Constant-time byte-slice comparison (fixed minimum iterations + `black_box` to avoid length-knee leaks).
@@ -839,17 +862,54 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
 
 async fn auth_and_metrics_middleware(
     State(st): State<ServiceState>,
-    req: Request<axum::body::Body>,
+    #[cfg_attr(
+        not(feature = "enterprise-auth"),
+        expect(unused_mut, reason = "enterprise-auth inserts ResolvedRmatchIdentity into request extensions")
+    )]
+    mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     st.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
+    let is_admin_path = path.starts_with("/admin/");
+    let is_public = matches!(path.as_str(), "/" | "/healthz" | "/readyz" | "/openapi.json")
+        || (path == "/metrics" && st.public_metrics);
+
+    #[cfg(feature = "enterprise-auth")]
+    if let Some(ref rt) = st.enterprise_auth
+        && !is_public
+    {
+        let peer_ip = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+        match rt.authenticate_request(req.headers(), req.method(), is_admin_path, peer_ip).await {
+            Ok(Some(identity)) => {
+                req.extensions_mut().insert(identity);
+                return next.run(req).await;
+            }
+            Err(rejection) => {
+                st.metrics.auth_rejected_total.fetch_add(1, Ordering::Relaxed);
+                return rejection.into_response();
+            }
+            Ok(None) => {
+                let has_legacy = if is_admin_path { st.admin_api_key.is_some() } else { st.api_key.is_some() };
+                if !has_legacy {
+                    st.metrics.auth_rejected_total.fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer realm=\"rmatchd\"")],
+                        Json(json!({ "error": "authentication required" })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
     let provided = extract_bearer(req.headers());
 
     // Dedicated admin authentication for `/admin/*`:
     // - If `admin_api_key` is set, require `admin_api_key` (return 403 if a read-only `api_key` was presented, 401 otherwise).
     // - If `admin_api_key` is NOT set but `api_key` IS set, forbid `/admin/*` with 403 (read keys must not execute admin reloads).
-    if path.starts_with("/admin/") {
+    if is_admin_path {
         if let Some(ref admin_key) = st.admin_api_key {
             let is_admin = provided.is_some_and(|tok| ct_eq(tok.as_bytes(), admin_key.as_bytes()));
             if !is_admin {
@@ -883,20 +943,18 @@ async fn auth_and_metrics_middleware(
         return next.run(req).await;
     }
 
-    if let Some(ref expected) = st.api_key {
-        let is_public =
-            matches!(path, "/" | "/healthz" | "/readyz" | "/openapi.json") || (path == "/metrics" && st.public_metrics);
-        if !is_public {
-            let ok = provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes()));
-            if !ok {
-                st.metrics.auth_rejected_total.fetch_add(1, Ordering::Relaxed);
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, "Bearer realm=\"rmatchd\"")],
-                    Json(json!({ "error": "missing or invalid Bearer token" })),
-                )
-                    .into_response();
-            }
+    if let Some(ref expected) = st.api_key
+        && !is_public
+    {
+        let ok = provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes()));
+        if !ok {
+            st.metrics.auth_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer realm=\"rmatchd\"")],
+                Json(json!({ "error": "missing or invalid Bearer token" })),
+            )
+                .into_response();
         }
     }
 
@@ -1255,7 +1313,15 @@ fn validate_reload_path(
     Ok(raw_target)
 }
 
-async fn handle_admin_reload(State(st): State<ServiceState>, body: String) -> impl IntoResponse {
+async fn handle_admin_reload(
+    State(st): State<ServiceState>,
+    #[cfg_attr(
+        not(feature = "enterprise-auth"),
+        expect(unused_variables, reason = "extensions used only when enterprise-auth audit is enabled")
+    )]
+    extensions: axum::http::Extensions,
+    body: String,
+) -> impl IntoResponse {
     if st.reload_in_progress.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return (StatusCode::CONFLICT, Json(json!({ "error": "another reload is already in progress" })))
             .into_response();
@@ -1302,15 +1368,36 @@ async fn handle_admin_reload(State(st): State<ServiceState>, body: String) -> im
         })
         .await;
 
+    #[cfg(feature = "enterprise-auth")]
+    let peer_ip = extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip().to_string());
+    #[cfg(feature = "enterprise-auth")]
+    let auth_identity = extensions.get::<enterprise_auth::ResolvedRmatchIdentity>().cloned();
+
     let (target_path, new_idx, reloads) = match outcome {
         Ok(Ok(v)) => v,
-        Ok(Err((code, msg))) => return (code, Json(json!({ "error": msg }))).into_response(),
+        Ok(Err((code, msg))) => {
+            #[cfg(feature = "enterprise-auth")]
+            if let (Some(rt), Some(id)) = (&st.enterprise_auth, &auth_identity) {
+                rt.audit_admin_reload(id, false, &msg, peer_ip).await;
+            }
+            return (code, Json(json!({ "error": msg }))).into_response();
+        }
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("reload worker error: {e}") })))
-                .into_response();
+            let msg = format!("reload worker error: {e}");
+            #[cfg(feature = "enterprise-auth")]
+            if let (Some(rt), Some(id)) = (&st.enterprise_auth, &auth_identity) {
+                rt.audit_admin_reload(id, false, &msg, peer_ip).await;
+            }
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response();
         }
     };
     let reload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    #[cfg(feature = "enterprise-auth")]
+    if let (Some(rt), Some(id)) = (&st.enterprise_auth, &auth_identity) {
+        let detail = format!("reloaded {} (records={})", target_path.display(), new_idx.record_count());
+        rt.audit_admin_reload(id, true, &detail, peer_ip).await;
+    }
 
     (
         StatusCode::OK,
@@ -1953,8 +2040,11 @@ mod tests {
             batch_pool: Arc::new(BatchWorkerPool::new(2).unwrap()),
             reload_in_progress: Arc::new(AtomicBool::new(true)),
             metrics: Arc::new(ServiceMetrics::default()),
+            #[cfg(feature = "enterprise-auth")]
+            enterprise_auth: None,
         };
-        let conflict_resp = handle_admin_reload(State(state), "{}".to_string()).await.into_response();
+        let conflict_resp =
+            handle_admin_reload(State(state), axum::http::Extensions::new(), "{}".to_string()).await.into_response();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
 
         // 5. BatchWorkerPool survives a panicked job and continues serving subsequent work
@@ -2102,6 +2192,8 @@ mod tests {
             batch_pool: Arc::new(BatchWorkerPool::inline()),
             reload_in_progress: Arc::new(AtomicBool::new(false)),
             metrics: Arc::new(ServiceMetrics::default()),
+            #[cfg(feature = "enterprise-auth")]
+            enterprise_auth: None,
         };
         let state_dbg = format!("{state:?}");
         assert!(!state_dbg.contains("state-read-secret"), "ServiceState Debug leaked api_key: {state_dbg}");

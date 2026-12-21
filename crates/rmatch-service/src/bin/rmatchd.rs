@@ -304,6 +304,11 @@ async fn main() -> ExitCode {
         }
     }
 
+    if let Err(msg) = cfg.auth.validate() {
+        eprintln!("error: invalid [auth] configuration: {msg}");
+        return ExitCode::FAILURE;
+    }
+
     for origin in &cfg.allowed_origins {
         if !validate_origin_entry(origin) {
             eprintln!(
@@ -316,8 +321,9 @@ async fn main() -> ExitCode {
 
     let has_api = cfg.api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
     let has_admin = cfg.admin_api_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+    let has_auth = has_api || cfg.auth.enabled;
     if let Ok(parsed_addr) = cfg.bind.parse::<SocketAddr>()
-        && let Err(msg) = check_bind_auth_policy(parsed_addr, has_api, cfg.allow_unauthenticated)
+        && let Err(msg) = check_bind_auth_policy(parsed_addr, has_auth, cfg.allow_unauthenticated)
     {
         eprintln!("error: {msg}");
         return ExitCode::FAILURE;
@@ -349,17 +355,32 @@ async fn main() -> ExitCode {
         }
     };
     if let Ok(local_addr) = listener.local_addr()
-        && let Err(msg) = check_bind_auth_policy(local_addr, has_api, cfg.allow_unauthenticated)
+        && let Err(msg) = check_bind_auth_policy(local_addr, has_auth, cfg.allow_unauthenticated)
     {
         eprintln!("error: {msg}");
         return ExitCode::FAILURE;
     }
 
-    let auth_label = match (has_api, has_admin) {
-        (true, true) => "bearer+admin",
-        (true, false) => "bearer-auth",
-        (false, true) => "admin-only",
-        (false, false) => "open",
+    #[cfg(feature = "enterprise-auth")]
+    let enterprise_auth = if cfg.auth.enabled {
+        match rmatch_service::enterprise_auth::RmatchAuthRuntime::from_config(&cfg.auth).await {
+            Ok(rt) => Some(Arc::new(rt)),
+            Err(e) => {
+                eprintln!("error initializing enterprise [auth]: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let auth_label = match (cfg.auth.enabled, has_api, has_admin) {
+        (true, true, _) => "enterprise+bearer",
+        (true, false, _) => "enterprise-auth",
+        (false, true, true) => "bearer+admin",
+        (false, true, false) => "bearer-auth",
+        (false, false, true) => "admin-only",
+        (false, false, false) => "open",
     };
     println!(
         "rmatchd listening on http://{} | index={} ({} records, {} clusters, opened in {open_ms:.2} ms, warm={warm_mode:?}, auth={auth_label})",
@@ -373,6 +394,9 @@ async fn main() -> ExitCode {
     println!("  OpenAPI 3.1:  GET  http://{}/openapi.json", cfg.bind);
     println!("  Metrics:      GET  http://{}/metrics", cfg.bind);
     println!("  MCP endpoint: POST http://{}/mcp (2025-03-26)", cfg.bind);
+    if cfg.auth.enabled {
+        println!("  Auth routes:  http://{}{}/login", cfg.bind, cfg.auth.mount_prefix);
+    }
 
     let app = match try_build_router_with_options(
         idx,
@@ -387,6 +411,8 @@ async fn main() -> ExitCode {
             allowed_origins: cfg.allowed_origins,
             max_concurrency: cfg.max_concurrency,
             max_batch_size: cfg.max_batch_size,
+            #[cfg(feature = "enterprise-auth")]
+            enterprise_auth: enterprise_auth.clone(),
         },
     ) {
         Ok(app) => app,
@@ -395,7 +421,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await {
+    let serve_res = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    #[cfg(feature = "enterprise-auth")]
+    if let Some(rt) = enterprise_auth {
+        rt.shutdown().await;
+    }
+    if let Err(e) = serve_res {
         eprintln!("server error: {e}");
         return ExitCode::FAILURE;
     }

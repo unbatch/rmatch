@@ -125,6 +125,14 @@ pub(crate) enum SectionKind {
     TfHashes = 42,
     /// Optional zero-copy POD TF counts (`u32`, parallel to `TfHashes`).
     TfCounts = 43,
+    /// Optional persistent monotonic entity IDs (`u64`, length `cluster_count`).
+    ClusterPersistentIds = 44,
+    /// Optional dense vector column metadata (`n_comp * 4` `u64` entries: `[dim, vals_start, bits_start, bits_len]`).
+    VecColMeta = 45,
+    /// Optional flat unit-normalized `f32` dense vectors across all `CosineVector` comparisons.
+    VecColValues = 46,
+    /// Optional 1-bit validity bitsets (`u64`) for dense vectors across all `CosineVector` comparisons.
+    VecColValidBits = 47,
 }
 
 impl SectionKind {
@@ -159,6 +167,10 @@ impl SectionKind {
             41 => Some(Self::TfColMeta),
             42 => Some(Self::TfHashes),
             43 => Some(Self::TfCounts),
+            44 => Some(Self::ClusterPersistentIds),
+            45 => Some(Self::VecColMeta),
+            46 => Some(Self::VecColValues),
+            47 => Some(Self::VecColValidBits),
             _ => None,
         }
     }
@@ -174,6 +186,10 @@ impl SectionKind {
                 | Self::TfColMeta
                 | Self::TfHashes
                 | Self::TfCounts
+                | Self::ClusterPersistentIds
+                | Self::VecColMeta
+                | Self::VecColValues
+                | Self::VecColValidBits
         )
     }
 }
@@ -209,6 +225,9 @@ pub struct IndexMetadata {
     /// Count of pairs rejected by hard `cannot-link` vetoes.
     #[serde(default)]
     pub veto_count: u64,
+    /// Next unused monotonic persistent entity ID for incremental delta runs.
+    #[serde(default)]
+    pub next_entity_id: Option<u64>,
 }
 
 /// Compute 10-bin probability histogram and veto count from batch scored pairs.
@@ -332,6 +351,14 @@ pub struct RmatchIndex {
     snm_key_blob: Region<u8>,
     snm_key_off: Region<u64>,
     snm_recs: Region<u32>,
+
+    // Optional persistent monotonic entity IDs (section 44; empty when unused)
+    cluster_persistent_ids: Region<u64>,
+
+    // Optional dense vector columns (sections 45..47; empty when no CosineVector rules)
+    vec_col_meta: Region<u64>,
+    vec_col_values: Region<f32>,
+    vec_col_valid_bits: Region<u64>,
 }
 
 struct QueryColMaps {
@@ -525,6 +552,7 @@ impl RmatchIndex {
 
         // 5b. Pack zero-copy POD TF dictionary (pruned to count > 1, sorted per comparison)
         let (tf_col_meta, tf_hashes, tf_counts) = pack_pod_tf_table(&tf_table);
+        let (vec_col_meta, vec_col_values, vec_col_valid_bits) = pack_vector_columns(&norm_cols.vector_cols);
         let compiled_scorer = CompiledScorer::compile(model);
 
         let created_at = now_unix();
@@ -554,6 +582,7 @@ impl RmatchIndex {
                 blocking_stats,
                 score_histogram,
                 veto_count,
+                next_entity_id: None,
             },
             compiled_scorer,
             tf_col_meta: Region::owned(tf_col_meta),
@@ -585,7 +614,52 @@ impl RmatchIndex {
             snm_key_blob: Region::owned(snm_key_blob),
             snm_key_off: Region::owned(snm_key_off),
             snm_recs: Region::owned(snm_recs),
+            cluster_persistent_ids: Region::empty(),
+            vec_col_meta: Region::owned(vec_col_meta),
+            vec_col_values: Region::owned(vec_col_values),
+            vec_col_valid_bits: Region::owned(vec_col_valid_bits),
         }
+    }
+
+    /// Return persistent monotonic entity IDs indexed by `ClusterId`, if recorded on this index.
+    #[must_use]
+    pub fn cluster_entity_ids(&self) -> Option<&[u64]> {
+        if self.cluster_persistent_ids.is_empty() { None } else { Some(self.cluster_persistent_ids.as_slice()) }
+    }
+
+    /// Return the persistent entity ID for `cid` (falling back to `u64::from(cid.0)` when unset).
+    #[must_use]
+    #[inline]
+    pub fn entity_id_for_cluster(&self, cid: ClusterId) -> u64 {
+        self.cluster_persistent_ids.get(cid.as_usize()).copied().unwrap_or_else(|| u64::from(cid.0))
+    }
+
+    /// Return the next unused monotonic entity ID stored in metadata, if any.
+    #[must_use]
+    pub const fn next_entity_id(&self) -> Option<u64> {
+        self.metadata.next_entity_id
+    }
+
+    /// Attach persistent monotonic entity IDs (from [`crate::delta::reconcile_clusters`]) onto this index
+    /// so subsequent writes persist section `44` (`ClusterPersistentIds`) and `metadata.next_entity_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `cluster_entity_ids.len() != self.cluster_count()`.
+    pub fn set_persistent_entity_ids(&mut self, cluster_entity_ids: Vec<u64>, next_entity_id: u64) -> io::Result<()> {
+        if cluster_entity_ids.len() != self.cluster_count() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cluster_entity_ids length ({}) does not match cluster_count ({})",
+                    cluster_entity_ids.len(),
+                    self.cluster_count()
+                ),
+            ));
+        }
+        self.cluster_persistent_ids = Region::owned(cluster_entity_ids);
+        self.metadata.next_entity_id = Some(next_entity_id);
+        Ok(())
     }
 
     /// Serialize this index to an `RMATCH01` byte vector.
@@ -665,7 +739,7 @@ impl RmatchIndex {
         let tf_legacy_bytes = encode_empty_legacy_tf_header(tf_col_meta_slice, self.model.comparisons.len());
         let meta_bytes = serde_json::to_vec(&self.metadata).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
 
-        let sections: Vec<PendingSec<'_>> = vec![
+        let mut sections: Vec<PendingSec<'_>> = vec![
             PendingSec::from_slice(SectionKind::ModelSection, &model_bytes),
             PendingSec::from_slice(SectionKind::TfDictSection, &tf_legacy_bytes),
             PendingSec::from_slice(SectionKind::BlockPassRanges, &self.block_pass_ranges),
@@ -696,6 +770,14 @@ impl RmatchIndex {
             PendingSec::from_slice(SectionKind::TfHashes, tf_hashes_slice),
             PendingSec::from_slice(SectionKind::TfCounts, tf_counts_slice),
         ];
+        if !self.cluster_persistent_ids.is_empty() {
+            sections.push(PendingSec::from_slice(SectionKind::ClusterPersistentIds, &self.cluster_persistent_ids));
+        }
+        if !self.vec_col_meta.is_empty() {
+            sections.push(PendingSec::from_slice(SectionKind::VecColMeta, &self.vec_col_meta));
+            sections.push(PendingSec::from_slice(SectionKind::VecColValues, &self.vec_col_values));
+            sections.push(PendingSec::from_slice(SectionKind::VecColValidBits, &self.vec_col_valid_bits));
+        }
 
         let dataset_bytes = self.provenance.dataset.as_bytes();
         let dataset_len_u32 = u32::try_from(dataset_bytes.len())
@@ -1064,6 +1146,21 @@ impl RmatchIndex {
                 (Region::empty(), Region::empty(), Region::owned(vec![0u64]), Region::empty())
             };
 
+        let cluster_persistent_ids = if let Some(&e_pid) = dir_map.get(&(SectionKind::ClusterPersistentIds as u32)) {
+            backing.region::<u64>(e_pid)?
+        } else {
+            Region::empty()
+        };
+        let (vec_col_meta, vec_col_values, vec_col_valid_bits) = if let (Some(&e_vm), Some(&e_vv), Some(&e_vb)) = (
+            dir_map.get(&(SectionKind::VecColMeta as u32)),
+            dir_map.get(&(SectionKind::VecColValues as u32)),
+            dir_map.get(&(SectionKind::VecColValidBits as u32)),
+        ) {
+            (backing.region::<u64>(e_vm)?, backing.region::<f32>(e_vv)?, backing.region::<u64>(e_vb)?)
+        } else {
+            (Region::empty(), Region::empty(), Region::empty())
+        };
+
         let n = usize::try_from(record_count).map_err(|_| bad("record_count exceeds addressable memory"))?;
         let c = usize::try_from(cluster_count).map_err(|_| bad("cluster_count exceeds addressable memory"))?;
         let n_plus_1 = n.checked_add(1).ok_or_else(|| bad("record_count + 1 overflow"))?;
@@ -1099,6 +1196,8 @@ impl RmatchIndex {
             || (!has_pod_tf && tf_table.per_comparison.len() != n_comp)
             || (!snm_pass_ranges.is_empty() && snm_pass_ranges.len() != n_passes_x2)
             || snm_key_off.len() != snm_key_off_len
+            || (!cluster_persistent_ids.is_empty() && cluster_persistent_ids.len() != c)
+            || (!vec_col_meta.is_empty() && vec_col_meta.len() != n_comp.saturating_mul(4))
         {
             return Err(bad("structural length mismatch"));
         }
@@ -1224,6 +1323,10 @@ impl RmatchIndex {
             snm_key_blob,
             snm_key_off,
             snm_recs,
+            cluster_persistent_ids,
+            vec_col_meta,
+            vec_col_values,
+            vec_col_valid_bits,
         })
     }
 
@@ -1313,6 +1416,40 @@ impl RmatchIndex {
             return Some(RecordId(num));
         }
         None
+    }
+
+    /// Resolve an exact `(source_name, record_key)` pair to a [`RecordId`] in `O(log N)` with no
+    /// numeric `RecordId` fallback. When `source_name` is empty, matches the first record with
+    /// exact `record_key`.
+    #[must_use]
+    pub fn resolve_source_key(&self, source_name: &str, record_key: &str) -> Option<RecordId> {
+        if record_key.is_empty() {
+            return None;
+        }
+        let h = fnv1a_64(record_key.as_bytes());
+        let pos = self.key_hashes.partition_point(|&x| x < h);
+        let mut idx = pos;
+        while idx < self.key_hashes.len() && self.key_hashes[idx] == h {
+            let rid = RecordId(self.key_ids[idx]);
+            if self.record_key(rid) == record_key && (source_name.is_empty() || self.record_source(rid) == source_name)
+            {
+                return Some(rid);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Return `(cluster_id, cluster_size)` for `rec` directly from mapped `EntityMap` regions
+    /// with zero heap allocations and zero `ColdAttrs` page faults.
+    #[must_use]
+    #[inline]
+    pub fn record_cluster_info(&self, rec: RecordId) -> Option<(u32, u32)> {
+        let cid = *self.record_to_cluster.get(rec.as_usize())?;
+        let cid_usize = cid as usize;
+        let start = *self.cluster_off.get(cid_usize)?;
+        let end = *self.cluster_off.get(cid_usize.checked_add(1)?)?;
+        Some((cid, end.saturating_sub(start)))
     }
 
     /// Probe `BlockingIndex` for pass `pass_idx` and key `hash` using the 4 KiB page-fence table (`<= 1` I/O page).
@@ -1629,6 +1766,21 @@ impl RmatchIndex {
         let query_swap_ref: Vec<Option<&str>> = query_swap_owned.iter().map(|s| s.as_deref()).collect();
 
         let tf_refs = self.tf_col_refs();
+        let query_vecs: Vec<Option<Vec<f32>>> = self
+            .model
+            .comparisons
+            .iter()
+            .enumerate()
+            .map(|(c_idx, rule)| {
+                if rule.comparator != crate::model::ComparatorKind::CosineVector {
+                    return None;
+                }
+                let raw = query_raw[c_idx];
+                let parsed = crate::vector::parse_vector_str(raw, None)?;
+                let mut unit = vec![0.0_f32; parsed.len()];
+                if crate::vector::normalize_unit_f32(&parsed, &mut unit) { Some(unit) } else { None }
+            })
+            .collect();
 
         // Fast score pass over candidates using precompiled scorer + TF-safe suffix pruning + zero-copy TfColRef
         let mut ranked: Vec<(f64, f64, u32)> = Vec::new();
@@ -1645,16 +1797,25 @@ impl RmatchIndex {
                 }
                 let a = query_norm_ref[c_idx];
                 let b = self.norm_value(c_idx, rec);
-                let owned_sb;
-                let sb: Option<&str> = if let Some(sc) = self.swap_comp_idx[c_idx] {
-                    Some(self.norm_value(sc, rec))
-                } else if let Some(ci) = self.swap_cold_idx[c_idx] {
-                    owned_sb = normalize_value_cow(self.cold_value(ci, rec), rule.normalizer);
-                    Some(owned_sb.as_ref())
-                } else {
-                    None
-                };
-                let ev = evaluate_comparison_ext(rule, a, b, None, None, query_swap_ref[c_idx], sb);
+                let ev =
+                    if rule.comparator == crate::model::ComparatorKind::CosineVector && !self.vec_col_meta.is_empty() {
+                        let sim = query_vecs[c_idx]
+                            .as_deref()
+                            .and_then(|qv| self.cosine_query_mapped(c_idx, rec, qv))
+                            .map(f64::from);
+                        crate::scoring::evaluate_cosine_similarity(rule, sim)
+                    } else {
+                        let owned_sb;
+                        let sb: Option<&str> = if let Some(sc) = self.swap_comp_idx[c_idx] {
+                            Some(self.norm_value(sc, rec))
+                        } else if let Some(ci) = self.swap_cold_idx[c_idx] {
+                            owned_sb = normalize_value_cow(self.cold_value(ci, rec), rule.normalizer);
+                            Some(owned_sb.as_ref())
+                        } else {
+                            None
+                        };
+                        evaluate_comparison_ext(rule, a, b, None, None, query_swap_ref[c_idx], sb)
+                    };
                 if ev.vetoed {
                     vetoed = true;
                     break;
@@ -1760,6 +1921,57 @@ impl RmatchIndex {
 
         MatchResponse { candidates_evaluated, hits }
     }
+
+    /// Evaluate cosine similarity between a unit-normalized query vector and an indexed row's stored vector.
+    #[must_use]
+    fn cosine_query_mapped(&self, comp_idx: usize, rec: RecordId, unit_query: &[f32]) -> Option<f32> {
+        let base = comp_idx.checked_mul(4)?;
+        let dim = usize::try_from(*self.vec_col_meta.get(base)?).ok()?;
+        if dim == 0 || unit_query.len() != dim {
+            return None;
+        }
+        let vals_start = usize::try_from(*self.vec_col_meta.get(base + 1)?).ok()?;
+        let bits_start = usize::try_from(*self.vec_col_meta.get(base + 2)?).ok()?;
+        let bits_len = usize::try_from(*self.vec_col_meta.get(base + 3)?).ok()?;
+        let r = rec.as_usize();
+        let word_idx = r >> 6;
+        if word_idx >= bits_len {
+            return None;
+        }
+        let word = *self.vec_col_valid_bits.get(bits_start.checked_add(word_idx)?)?;
+        if (word & (1u64 << (r & 63))) == 0 {
+            return None;
+        }
+        let row_off = vals_start.checked_add(r.checked_mul(dim)?)?;
+        let row_end = row_off.checked_add(dim)?;
+        let row_slice = self.vec_col_values.as_slice().get(row_off..row_end)?;
+        crate::vector::cosine_unit_f32(row_slice, unit_query)
+    }
+}
+
+fn pack_vector_columns(vector_cols: &[Option<crate::vector::VectorColumn>]) -> (Vec<u64>, Vec<f32>, Vec<u64>) {
+    if !vector_cols.iter().any(Option::is_some) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut meta = Vec::with_capacity(vector_cols.len() * 4);
+    let mut vals = Vec::new();
+    let mut bits = Vec::new();
+    for vc_opt in vector_cols {
+        if let Some(vc) = vc_opt {
+            let v_start = vals.len() as u64;
+            let b_start = bits.len() as u64;
+            let b_len = vc.raw_valid_bits().len() as u64;
+            vals.extend_from_slice(vc.raw_values());
+            bits.extend_from_slice(vc.raw_valid_bits());
+            meta.push(vc.dim() as u64);
+            meta.push(v_start);
+            meta.push(b_start);
+            meta.push(b_len);
+        } else {
+            meta.extend_from_slice(&[0u64; 4]);
+        }
+    }
+    (meta, vals, bits)
 }
 
 pub(crate) fn pack_pod_tf_table(tf_table: &TfTable) -> (Vec<u64>, Vec<u64>, Vec<u32>) {

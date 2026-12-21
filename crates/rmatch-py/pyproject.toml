@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rmatch-py"
-version = "0.1.1"
+version = "0.2.0"
 description = "High-performance Rust Entity Resolution engine with zero-copy Arrow interop for PyArrow, Polars, and DuckDB"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -29,8 +29,9 @@ Issues = "https://github.com/unbatch/rmatch/issues"
 [project.optional-dependencies]
 arrow = ["pyarrow>=14.0"]
 polars = ["polars>=1.0"]
-duckdb = ["duckdb>=1.0"]
-dev = ["pytest>=8.0", "pyarrow>=14.0", "duckdb>=1.0"]
+duckdb = ["duckdb>=1.0", "pyarrow>=14.0"]
+all = ["pyarrow>=14.0", "polars>=1.0", "duckdb>=1.0"]
+dev = ["pytest>=8.0", "pyarrow>=14.0", "polars>=1.0", "duckdb>=1.0"]
 
 [tool.maturin]
 python-source = "python"

@@ -16,7 +16,7 @@ use crate::cluster::{
 use crate::hash::{FastMap, FastSet, fnv1a_64, splitmix64};
 use crate::index::{ClusterView, EntityRecordView, RmatchIndex, compute_score_histogram};
 use crate::model::{ComparatorKind, LinkMode, ModelSpec};
-use crate::normalize::{compute_iin_bin_check_digit, validate_iin_bin};
+use crate::normalize::compute_iin_bin_check_digit;
 use crate::scoring::{MatchExplanation, NormalizedColumns, ScoredPair, TfTable, evaluate_comparison_ext};
 use crate::storage::{RecordId, RecordTable};
 
@@ -267,9 +267,10 @@ fn detect_transitive_cannot_links_on_wcc(
         }
         for &c_idx in &cl_rules {
             let rule = &model.comparisons[c_idx];
+            let validated_kind = rule.comparator.validated_id_kind();
             if rule.cannot_link_on_mismatch
                 && rule.swap_column.is_none()
-                && matches!(rule.comparator, ComparatorKind::IinBin | ComparatorKind::Exact)
+                && (validated_kind.is_some() || rule.comparator == ComparatorKind::Exact)
             {
                 // O(k) fast path: store canonical value hashes per populated member instead of O(k^2) pairs.
                 let mut populated: Vec<(u32, u64)> = Vec::new();
@@ -280,9 +281,9 @@ fn detect_transitive_cannot_links_on_wcc(
                     if v.is_empty() {
                         continue;
                     }
-                    let h = if rule.comparator == ComparatorKind::IinBin {
-                        match validate_iin_bin(v) {
-                            Some(info) => fnv1a_64(info.normalized.as_bytes()),
+                    let h = if let Some(kind) = validated_kind {
+                        match crate::validators::normalize_and_validate_id(kind, v) {
+                            Some(canon) => fnv1a_64(canon.as_bytes()),
                             None => continue,
                         }
                     } else {

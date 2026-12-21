@@ -300,7 +300,7 @@ pub fn build_rgraph01_bytes(
     golden_records: &[GoldenRecord],
     scored_pairs: &[ScoredPair],
 ) -> io::Result<(Vec<u8>, RgraphExportStats)> {
-    let inputs = collect_in_memory_inputs(table, model, clusters, golden_records, scored_pairs)?;
+    let inputs = collect_in_memory_inputs(table, model, clusters, golden_records, scored_pairs, None)?;
     let mut out = Vec::new();
     let stats = write_rgraph01_to_writer(&mut out, dataset, inputs)?;
     Ok((out, stats))
@@ -321,12 +321,52 @@ pub fn write_rgraph01(
     golden_records: &[GoldenRecord],
     scored_pairs: &[ScoredPair],
 ) -> io::Result<RgraphExportStats> {
-    let inputs = collect_in_memory_inputs(table, model, clusters, golden_records, scored_pairs)?;
+    write_rgraph01_with_entity_ids(path, dataset, table, model, clusters, golden_records, scored_pairs, None)
+}
+
+/// Write an `RGRAPH01` binary snapshot atomically, using persistent monotonic `cluster_entity_ids`
+/// (when supplied) as `GoldenEntity` node keys so entity IDs stay stable across incremental refreshes.
+///
+/// # Errors
+///
+/// Returns an I/O error if creating, writing, or atomically renaming the snapshot file fails.
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "RGRAPH01 export accepts resolution artifacts plus optional persistent IDs"
+)]
+pub fn write_rgraph01_with_entity_ids(
+    path: &Path,
+    dataset: &str,
+    table: &RecordTable,
+    model: &ModelSpec,
+    clusters: &ClusterResult,
+    golden_records: &[GoldenRecord],
+    scored_pairs: &[ScoredPair],
+    cluster_entity_ids: Option<&[u64]>,
+) -> io::Result<RgraphExportStats> {
+    let inputs = collect_in_memory_inputs(table, model, clusters, golden_records, scored_pairs, cluster_entity_ids)?;
     write_rgraph01_atomic(path, dataset, inputs)
 }
 
 /// Write an `RGRAPH01` binary snapshot directly from a disk-backed [`ExternalRecordStore`] +
 /// [`ExternalResolutionOutput`] without materializing a full `RecordTable` or `Vec<GoldenRecord>`.
+///
+/// # Errors
+///
+/// Returns an I/O error if streaming golden records or writing the `RGRAPH01` file fails.
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+pub fn write_rgraph01_external(
+    path: &Path,
+    dataset: &str,
+    store: &ExternalRecordStore,
+    model: &ModelSpec,
+    out: &ExternalResolutionOutput,
+) -> io::Result<RgraphExportStats> {
+    write_rgraph01_external_with_entity_ids(path, dataset, store, model, out, None)
+}
+
+/// Write an `RGRAPH01` binary snapshot from an external resolution run with optional persistent entity IDs.
 ///
 /// # Errors
 ///
@@ -340,12 +380,13 @@ pub fn write_rgraph01(
     clippy::cast_possible_truncation,
     reason = "RGRAPH01 node/record/cluster IDs and f32 hot scores fit in u32/f32"
 )]
-pub fn write_rgraph01_external(
+pub fn write_rgraph01_external_with_entity_ids(
     path: &Path,
     dataset: &str,
     store: &ExternalRecordStore,
     model: &ModelSpec,
     out: &ExternalResolutionOutput,
+    cluster_entity_ids: Option<&[u64]>,
 ) -> io::Result<RgraphExportStats> {
     let c_count = u32::try_from(out.clusters.cluster_count())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 cluster_count exceeds u32::MAX"))?;
@@ -370,8 +411,9 @@ pub fn write_rgraph01_external(
     // 1. GoldenEntity nodes streamed one cluster at a time
     stream_golden_records(store, &out.clusters, &model.survivorship, |gr| {
         let cid = gr.cluster_id;
-        keys.push(format!("{cid}"));
-        let disp = display_col.and_then(|c| gr.fields.get(c)).cloned().unwrap_or_else(|| format!("Entity #{cid}"));
+        let eid = cluster_entity_ids.and_then(|ids| ids.get(cid as usize).copied()).unwrap_or_else(|| u64::from(cid));
+        keys.push(format!("{eid}"));
+        let disp = display_col.and_then(|c| gr.fields.get(c)).cloned().unwrap_or_else(|| format!("Entity #{eid}"));
         names.push(disp);
         labels.push(LABEL_GOLDEN_ENTITY);
         hot_scores.push(gr.confidence);
@@ -499,6 +541,7 @@ fn collect_in_memory_inputs(
     clusters: &ClusterResult,
     golden_records: &[GoldenRecord],
     scored_pairs: &[ScoredPair],
+    cluster_entity_ids: Option<&[u64]>,
 ) -> io::Result<GraphBuildInputs> {
     let c_count = u32::try_from(clusters.cluster_count())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RGRAPH01 cluster_count exceeds u32::MAX"))?;
@@ -535,12 +578,13 @@ fn collect_in_memory_inputs(
     if golden_records.is_empty() {
         for cid in 0..clusters.cluster_count() {
             let cid_u32 = cid as u32;
+            let eid = cluster_entity_ids.and_then(|ids| ids.get(cid).copied()).unwrap_or_else(|| u64::from(cid_u32));
             let members = clusters.members_of(crate::storage::ClusterId(cid_u32));
             let conf = clusters.cluster_confidence[cid];
-            keys.push(format!("{cid}"));
+            keys.push(format!("{eid}"));
             let disp = disp_col_idx
                 .and_then(|ci| members.iter().map(|&r| table.get(r, ci)).find(|s| !s.is_empty()))
-                .map_or_else(|| format!("Entity #{cid}"), str::to_string);
+                .map_or_else(|| format!("Entity #{eid}"), str::to_string);
             names.push(disp);
             labels.push(LABEL_GOLDEN_ENTITY);
             hot_scores.push(conf);
@@ -550,8 +594,9 @@ fn collect_in_memory_inputs(
     } else {
         for (cid, gr) in golden_records.iter().enumerate() {
             let cid_u32 = cid as u32;
-            keys.push(format!("{cid}"));
-            let disp = display_col.and_then(|c| gr.fields.get(c)).cloned().unwrap_or_else(|| format!("Entity #{cid}"));
+            let eid = cluster_entity_ids.and_then(|ids| ids.get(cid).copied()).unwrap_or_else(|| u64::from(cid_u32));
+            keys.push(format!("{eid}"));
+            let disp = display_col.and_then(|c| gr.fields.get(c)).cloned().unwrap_or_else(|| format!("Entity #{eid}"));
             names.push(disp);
             labels.push(LABEL_GOLDEN_ENTITY);
             hot_scores.push(gr.confidence);

@@ -172,6 +172,7 @@ pub struct RecordTable {
     record_keys: StringColumn,
     source_ids: Vec<SourceId>,
     source_names: Vec<String>,
+    vector_cols: HashMap<String, crate::vector::VectorColumn>,
 }
 
 impl RecordTable {
@@ -191,6 +192,7 @@ impl RecordTable {
             record_keys: StringColumn::new(),
             source_ids: Vec::new(),
             source_names: Vec::new(),
+            vector_cols: HashMap::new(),
         }
     }
 
@@ -210,6 +212,7 @@ impl RecordTable {
             record_keys: StringColumn::with_capacity(expected_rows, 12),
             source_ids: Vec::with_capacity(expected_rows),
             source_names: Vec::new(),
+            vector_cols: HashMap::new(),
         }
     }
 
@@ -418,11 +421,33 @@ impl RecordTable {
         self.columns.iter().filter(|c| !c.get(rec.as_usize()).is_empty()).count()
     }
 
+    /// Attach or replace a pre-normalized dense embedding [`crate::vector::VectorColumn`] for `name`.
+    pub fn set_vector_column(&mut self, name: String, col: crate::vector::VectorColumn) {
+        self.vector_cols.insert(name, col);
+    }
+
+    /// Look up a pre-normalized dense embedding column by name.
+    #[must_use]
+    pub fn vector_column(&self, name: &str) -> Option<&crate::vector::VectorColumn> {
+        self.vector_cols.get(name)
+    }
+
+    /// Return all attached dense embedding columns.
+    #[must_use]
+    pub fn vector_columns(&self) -> &HashMap<String, crate::vector::VectorColumn> {
+        &self.vector_cols
+    }
+
     /// Estimated heap bytes occupied by this table.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         let cols: usize = self.columns.iter().map(StringColumn::heap_bytes).sum();
-        cols + self.record_keys.heap_bytes() + self.source_ids.len() * std::mem::size_of::<SourceId>()
+        let vecs: usize = self
+            .vector_cols
+            .values()
+            .map(|v| std::mem::size_of_val(v.raw_values()) + std::mem::size_of_val(v.raw_valid_bits()))
+            .sum();
+        cols + vecs + self.record_keys.heap_bytes() + self.source_ids.len() * std::mem::size_of::<SourceId>()
     }
 }
 

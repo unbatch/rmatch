@@ -672,6 +672,11 @@ pub unsafe extern "C" fn rmatch_normalize_text(mode: *const c_char, input: *cons
             "email" => NormalizeMode::Email,
             "id_alnum" => NormalizeMode::IdAlnum,
             "alias_kz_ru_lat" => NormalizeMode::AliasKzRuLat,
+            "digits" => NormalizeMode::Digits,
+            "arabic_lat" => NormalizeMode::ArabicLat,
+            "greek_lat" => NormalizeMode::GreekLat,
+            "cjk_lat" => NormalizeMode::CjkLat,
+            "unicode_translit" => NormalizeMode::UnicodeTranslit,
             other => return Err(format!("unknown normalize mode '{other}'")),
         };
         Ok(normalize_value(inp, m))

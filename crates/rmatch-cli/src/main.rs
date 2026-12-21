@@ -20,7 +20,7 @@ use rmatch_core::pipeline::{
     AccuracyMetrics, RunOptions, evaluate_cluster_accuracy, generate_synthetic_kz_dataset, render_html_report,
     render_html_report_from_external, render_html_report_from_index, run_resolution_with_norm, top_clusters_from_table,
 };
-use rmatch_core::rgraph_export::{write_rgraph01, write_rgraph01_external};
+use rmatch_core::rgraph_export::{write_rgraph01_external_with_entity_ids, write_rgraph01_with_entity_ids};
 use rmatch_core::scoring::{
     EmConfig, NormalizedColumns, explain_record_maps, parse_record_json_map, train_em, train_em_with_norm,
 };
@@ -480,6 +480,35 @@ fn execute_resolution_command(
         eprintln!("warning(blocking): {w}");
     }
 
+    let delta_res = if let Some(prev_p) = parsed.opt("--previous-index") {
+        let prev = RmatchIndex::open(Path::new(prev_p), VerifyMode::Structural)?;
+        let rec = rmatch_core::delta::reconcile_clusters_with_table(
+            &prev,
+            prev.cluster_entity_ids(),
+            prev.next_entity_id(),
+            &out.clusters,
+            table,
+            false,
+        );
+        if let Some(dp) = parsed.opt("--out-delta") {
+            rmatch_io::write_delta_events(Path::new(dp), &rec.events)?;
+            println!(
+                "wrote delta events ({} events: new={}, unchanged={}, merges={}, splits={}, retired={}) -> {dp}",
+                rec.events.len(),
+                rec.summary.new_entities,
+                rec.summary.unchanged_entities,
+                rec.summary.merged_entities,
+                rec.summary.split_entities,
+                rec.summary.retired_entities,
+            );
+        }
+        Some(rec)
+    } else if parsed.opt("--out-delta").is_some() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "--out-delta requires --previous-index <OLD.rmatch>"));
+    } else {
+        None
+    };
+
     if let Some(p) = parsed.opt("--out-clusters") {
         write_clusters(Path::new(p), table, &out.clusters)?;
         println!("wrote clusters -> {p}");
@@ -494,7 +523,7 @@ fn execute_resolution_command(
     }
 
     if let Some(p) = parsed.opt("--out-index") {
-        let idx = RmatchIndex::build_with_parts(
+        let mut idx = RmatchIndex::build_with_parts(
             dataset_tag,
             table,
             &model,
@@ -504,13 +533,16 @@ fn execute_resolution_command(
             out.blocking_stats.clone(),
             &out.scored_pairs,
         );
+        if let Some(ref rec) = delta_res {
+            idx.set_persistent_entity_ids(rec.cluster_entity_ids.clone(), rec.next_entity_id)?;
+        }
         let bytes = idx.write_to_path(Path::new(p))?;
         println!("wrote RMATCH01 index ({bytes} bytes) -> {p}");
     }
     drop(norm_cols);
 
     if let Some(p) = parsed.opt("--emit-rgraph") {
-        let gstats = write_rgraph01(
+        let gstats = write_rgraph01_with_entity_ids(
             Path::new(p),
             dataset_tag,
             table,
@@ -518,6 +550,7 @@ fn execute_resolution_command(
             &out.clusters,
             &out.golden_records,
             &out.scored_pairs,
+            delta_res.as_ref().map(|r| r.cluster_entity_ids.as_slice()),
         )?;
         println!(
             "emitted RGRAPH01 snapshot -> {p} (nodes={}, edges={}, golden={}, attrs={}, {} bytes)",
@@ -572,13 +605,15 @@ fn cmd_dedupe(args: &[String]) -> io::Result<()> {
         "--out-pairs",
         "--out-golden",
         "--out-index",
+        "--previous-index",
+        "--out-delta",
         "--emit-rgraph",
         "--report",
         "--memory-budget-mb",
     ];
     if wants_help(args, VALUE_FLAGS) {
         println!(
-            "USAGE: rmatch dedupe --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <person_global|person_kz|company|product>] [--dataset <TAG>] [--external] [--spill-dir <DIR>] [--threads <N>] [--out-clusters <PATH>] [--out-pairs <PATH>] [--out-golden <PATH>] [--out-index <PATH.rmatch>] [--emit-rgraph <PATH.rgraph>] [--report <PATH.html>] [--memory-budget-mb 512] [--force-spill] [--train-em [--labels <PAIRS.csv>]]"
+            "USAGE: rmatch dedupe --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <person_global|person_kz|company|product>] [--dataset <TAG>] [--external] [--spill-dir <DIR>] [--threads <N>] [--out-clusters <PATH>] [--out-pairs <PATH>] [--out-golden <PATH>] [--out-index <PATH.rmatch>] [--previous-index <OLD.rmatch>] [--out-delta <PATH.jsonl|parquet>] [--emit-rgraph <PATH.rgraph>] [--report <PATH.html>] [--memory-budget-mb 512] [--force-spill] [--train-em [--labels <PAIRS.csv>]]"
         );
         return Ok(());
     }
@@ -632,13 +667,51 @@ fn cmd_dedupe(args: &[String]) -> io::Result<()> {
         let out = run_external_resolution(
             &store,
             &model,
-            &ExternalRunOptions { memory_budget_mb: mem_mb, spill_dir: spill_dir.clone(), threads },
+            &ExternalRunOptions {
+                memory_budget_mb: mem_mb,
+                spill_dir: spill_dir.clone(),
+                threads,
+                force_sharded_cluster: false,
+            },
         )?;
         let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
 
         for w in &out.blocking_stats.warnings {
             eprintln!("warning(blocking): {w}");
         }
+        let delta_res = if let Some(prev_p) = parsed.opt("--previous-index") {
+            let prev = RmatchIndex::open(Path::new(prev_p), VerifyMode::Structural)?;
+            let c_cnt = out.clusters.cluster_count();
+            let rec = rmatch_core::delta::reconcile_clusters_from_iter(
+                &prev,
+                prev.cluster_entity_ids(),
+                prev.next_entity_id(),
+                (0..c_cnt).map(|cid| {
+                    let s = out.clusters.cluster_off[cid] as usize;
+                    let e = out.clusters.cluster_off[cid + 1] as usize;
+                    out.clusters.cluster_members[s..e].iter().map(|&r| RecordId(r))
+                }),
+                |rid| (store.source_name(store.source_id(rid)), store.record_key(rid)),
+                false,
+            );
+            if let Some(dp) = parsed.opt("--out-delta") {
+                rmatch_io::write_delta_events(Path::new(dp), &rec.events)?;
+                println!(
+                    "wrote delta events ({} events: new={}, unchanged={}, merges={}, splits={}, retired={}) -> {dp}",
+                    rec.events.len(),
+                    rec.summary.new_entities,
+                    rec.summary.unchanged_entities,
+                    rec.summary.merged_entities,
+                    rec.summary.split_entities,
+                    rec.summary.retired_entities,
+                );
+            }
+            Some(rec)
+        } else if parsed.opt("--out-delta").is_some() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "--out-delta requires --previous-index <OLD.rmatch>"));
+        } else {
+            None
+        };
         if let Some(p) = parsed.opt("--out-clusters") {
             write_clusters_external(Path::new(p), &store, &out.clusters)?;
             println!("wrote clusters (external) -> {p}");
@@ -652,12 +725,27 @@ fn cmd_dedupe(args: &[String]) -> io::Result<()> {
             println!("wrote golden records ({}) (external) -> {p}", out.clusters.cluster_count());
         }
         if let Some(p) = parsed.opt("--out-index") {
-            let bytes =
-                write_rmatch01_streaming(Path::new(p), tag, &store, &model, &out, mem_mb, spill_dir.as_deref())?;
+            let bytes = rmatch_core::external::write_rmatch01_streaming_with_entity_ids(
+                Path::new(p),
+                tag,
+                &store,
+                &model,
+                &out,
+                mem_mb,
+                spill_dir.as_deref(),
+                delta_res.as_ref().map(|r| (r.cluster_entity_ids.as_slice(), r.next_entity_id)),
+            )?;
             println!("wrote RMATCH01 index (streaming, {bytes} bytes) -> {p}");
         }
         if let Some(p) = parsed.opt("--emit-rgraph") {
-            let gstats = write_rgraph01_external(Path::new(p), tag, &store, &model, &out)?;
+            let gstats = write_rgraph01_external_with_entity_ids(
+                Path::new(p),
+                tag,
+                &store,
+                &model,
+                &out,
+                delta_res.as_ref().map(|r| r.cluster_entity_ids.as_slice()),
+            )?;
             println!(
                 "emitted RGRAPH01 snapshot (external) -> {p} (nodes={}, edges={}, golden={}, attrs={}, {} bytes)",
                 gstats.nodes, gstats.edges, gstats.golden_entities, gstats.attribute_nodes, gstats.bytes_written
@@ -761,6 +849,8 @@ fn cmd_build_index(args: &[String]) -> io::Result<()> {
         "--preset",
         "--labels",
         "--out",
+        "--previous-index",
+        "--out-delta",
         "--dataset",
         "--spill-dir",
         "--threads",
@@ -768,7 +858,7 @@ fn cmd_build_index(args: &[String]) -> io::Result<()> {
     ];
     if wants_help(args, VALUE_FLAGS) {
         println!(
-            "USAGE: rmatch build-index --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <person_global|person_kz|company|product>] --out <INDEX.rmatch> [--dataset <TAG>] [--external] [--spill-dir <DIR>] [--threads <N>] [--memory-budget-mb 512] [--force-spill] [--train-em [--labels <PAIRS.csv>]]"
+            "USAGE: rmatch build-index --input <FILE_OR_GLOB> [--model <MODEL.toml> | --preset <person_global|person_kz|company|product>] --out <INDEX.rmatch> [--previous-index <OLD.rmatch>] [--out-delta <PATH.jsonl|parquet>] [--dataset <TAG>] [--external] [--spill-dir <DIR>] [--threads <N>] [--memory-budget-mb 512] [--force-spill] [--train-em [--labels <PAIRS.csv>]]"
         );
         return Ok(());
     }
@@ -820,12 +910,51 @@ fn cmd_build_index(args: &[String]) -> io::Result<()> {
         let res = run_external_resolution(
             &store,
             &model,
-            &ExternalRunOptions { memory_budget_mb: mem_mb, spill_dir: spill_dir.clone(), threads },
+            &ExternalRunOptions {
+                memory_budget_mb: mem_mb,
+                spill_dir: spill_dir.clone(),
+                threads,
+                force_sharded_cluster: false,
+            },
         )?;
         for w in &res.blocking_stats.warnings {
             eprintln!("warning(blocking): {w}");
         }
-        let bytes = write_rmatch01_streaming(&out_path, tag, &store, &model, &res, mem_mb, spill_dir.as_deref())?;
+        let delta_res = if let Some(prev_p) = parsed.opt("--previous-index") {
+            let prev = RmatchIndex::open(Path::new(prev_p), VerifyMode::Structural)?;
+            let c_cnt = res.clusters.cluster_count();
+            let rec = rmatch_core::delta::reconcile_clusters_from_iter(
+                &prev,
+                prev.cluster_entity_ids(),
+                prev.next_entity_id(),
+                (0..c_cnt).map(|cid| {
+                    let s = res.clusters.cluster_off[cid] as usize;
+                    let e = res.clusters.cluster_off[cid + 1] as usize;
+                    res.clusters.cluster_members[s..e].iter().map(|&r| RecordId(r))
+                }),
+                |rid| (store.source_name(store.source_id(rid)), store.record_key(rid)),
+                false,
+            );
+            if let Some(dp) = parsed.opt("--out-delta") {
+                rmatch_io::write_delta_events(Path::new(dp), &rec.events)?;
+                println!("wrote delta events ({} events) -> {dp}", rec.events.len());
+            }
+            Some(rec)
+        } else if parsed.opt("--out-delta").is_some() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "--out-delta requires --previous-index <OLD.rmatch>"));
+        } else {
+            None
+        };
+        let bytes = rmatch_core::external::write_rmatch01_streaming_with_entity_ids(
+            &out_path,
+            tag,
+            &store,
+            &model,
+            &res,
+            mem_mb,
+            spill_dir.as_deref(),
+            delta_res.as_ref().map(|r| (r.cluster_entity_ids.as_slice(), r.next_entity_id)),
+        )?;
         println!(
             "built RMATCH01 index (external streaming) -> {} ({bytes} bytes, {} records, {} clusters) in {:.1} ms",
             out_path.display(),
@@ -882,7 +1011,7 @@ fn cmd_build_index(args: &[String]) -> io::Result<()> {
     for w in &res.blocking_stats.warnings {
         eprintln!("warning(blocking): {w}");
     }
-    let idx = RmatchIndex::build_with_parts(
+    let mut idx = RmatchIndex::build_with_parts(
         tag,
         &table,
         &model,
@@ -892,6 +1021,24 @@ fn cmd_build_index(args: &[String]) -> io::Result<()> {
         res.blocking_stats,
         &res.scored_pairs,
     );
+    if let Some(prev_p) = parsed.opt("--previous-index") {
+        let prev = RmatchIndex::open(Path::new(prev_p), VerifyMode::Structural)?;
+        let rec = rmatch_core::delta::reconcile_clusters_with_table(
+            &prev,
+            prev.cluster_entity_ids(),
+            prev.next_entity_id(),
+            &res.clusters,
+            &table,
+            false,
+        );
+        if let Some(dp) = parsed.opt("--out-delta") {
+            rmatch_io::write_delta_events(Path::new(dp), &rec.events)?;
+            println!("wrote delta events ({} events) -> {dp}", rec.events.len());
+        }
+        idx.set_persistent_entity_ids(rec.cluster_entity_ids, rec.next_entity_id)?;
+    } else if parsed.opt("--out-delta").is_some() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "--out-delta requires --previous-index <OLD.rmatch>"));
+    }
     let bytes = idx.write_to_path(&out_path)?;
     println!(
         "built RMATCH01 index -> {} ({bytes} bytes, {} records, {} clusters, {} blocking keys, {} page-fences) in {:.1} ms",
@@ -1771,7 +1918,12 @@ fn run_external_bench(
     let res = run_external_resolution(
         &store,
         &model,
-        &ExternalRunOptions { memory_budget_mb: mem_mb, spill_dir: spill_dir.map(Path::to_path_buf), threads },
+        &ExternalRunOptions {
+            memory_budget_mb: mem_mb,
+            spill_dir: spill_dir.map(Path::to_path_buf),
+            threads,
+            force_sharded_cluster: false,
+        },
     )?;
     let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
     let acc = evaluate_external_contiguous_accuracy(records, &entity_starts, &res.clusters);

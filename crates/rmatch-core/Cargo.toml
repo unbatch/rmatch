@@ -13,9 +13,11 @@ categories.workspace = true
 [features]
 default = ["mmap"]
 mmap = ["dep:memmap2"]
+transliterate = ["dep:any_ascii"]
 
 [dependencies]
 memmap2 = { workspace = true, optional = true }
+any_ascii = { version = "0.3.3", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

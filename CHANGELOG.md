@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- **Incremental / Delta Resolution & Persistent Entity IDs (`rmatch-core`, `rmatch-io`, `rmatch-cli`)**:
+  - Added `rmatch_core::delta` (`reconcile_clusters`, `reconcile_clusters_with_table`, `reconcile_clusters_from_iter`, `write_delta_events_jsonl`) preserving monotonic persistent `entity_id`s across refreshes with deterministic 1-to-1 majority claiming and emitting structured `NEW`, `UNCHANGED`, `MERGE`, and `SPLIT` delta events.
+  - Added optional backward-compatible `RMATCH01` section `44` (`ClusterPersistentIds`) + `IndexMetadata.next_entity_id`, zero-allocation `RmatchIndex::{resolve_source_key, record_cluster_info}`, persistent `GoldenEntity` keys in `write_rgraph01_with_entity_ids`, Parquet/JSONL `rmatch_io::write_delta_events`, and CLI `--previous-index` / `--out-delta` on `rmatch dedupe` and `rmatch build-index`.
+- **Out-of-Core 4-Pass Sharded Anti-Chaining Partitioner (`rmatch-core`)**:
+  - Added bounded-FD 4-pass sharded anti-chaining refinement in `external.rs` (auto-activating above memory budget or via `ExternalRunOptions::force_sharded_cluster`) with canonical adjacency/confidence ordering in `cluster.rs` guaranteeing bit-exact parity with unsharded clustering while keeping billion-row RAM bounded.
+- **Regional/Financial ID Validators, Multi-Script Transliteration & Hybrid Dense Vector Scoring (`rmatch-core`, `rmatch-io`, `rmatch-py`)**:
+  - Added `validators` module + 8 new `ComparatorKind` variants (`ru_inn`, `ru_ogrn`, `ua_edrpou`, `ua_rnokpp`, `eu_vat`, `lei`, `iban`, `bic`) with official check-digit verification (ISO 7064 Mod 97-10 `02..=98`, Spanish NIF/NIE/CIF, Dutch 11-proef & post-2020 Mod 97-10, etc.) and O(k) `cannot-link` conflict support.
+  - Added zero-dependency `arabic_lat` & ISO 843 `greek_lat` (monotonic, polytonic & NFD-safe) normalizers, `digits`, plus opt-in `--features transliterate` (`any_ascii`) powering `cjk_lat` / `unicode_translit`.
+  - Added `vector::VectorColumn` + `ComparatorKind::CosineVector`, native Arrow `FixedSizeList<Float32/Float64>` ingest in `rmatch-io`, and optional `RMATCH01` sections `45`–`47` (`VecColMeta`, `VecColValues`, `VecColValidBits`) for sub-ms online cosine scoring.
+- **Enterprise Auth inside `rmatchd` (`rmatch-service`)**:
+  - Added opt-in `--features enterprise-auth` (`unbatch-auth v0.2.0` with `local`, `oidc`, `ldap`, `api-tokens`, `cef`, `redb`, `axum`), declarative `[auth]` config in `rmatchd.toml`, fail-closed role/group/scope RBAC, CSRF-before-session enforcement, `must_change_password` lockout, CEF SIEM audit logging on `/admin/reload`, and 100% backward compatibility with static `--api-key` / `--admin-api-key`.
+- **Polars & DuckDB Native Arrow Integrations & Release Pipeline (`rmatch-py`, `.github/workflows/release.yml`)**:
+  - Added `rmatch.polars` (`dedupe`, `link`, `match_df`, thread-safe `df.rmatch` namespace) and `rmatch.duckdb` (`dedupe`, `link`, `match`, Arrow-vectorized SQL UDFs `rmatch_normalize`, `rmatch_validate_id`, `rmatch_match_json`) plus native `Index.match_arrow_stream` and `validate_id`.
+  - Added `.github/workflows/release.yml` and `scripts/release_meta.py` building release archives, `abi3-py39` wheels, sdist, and verified `SHA256SUMS` (with `# TODO` registry-publish stubs).
+
 ## [0.1.1] - 2026-12-13
 
 ### Added

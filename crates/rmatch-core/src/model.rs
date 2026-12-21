@@ -169,6 +169,24 @@ pub enum ComparatorKind {
     MongeElkan,
     /// Best-of-pair similarity across multi-valued alias strings (`|`-separated or `AliasKzRuLat`).
     AliasBestMatch,
+    /// Russian 10-digit (legal) or 12-digit (individual) INN with official weighted mod-11 check digits.
+    RuInn,
+    /// Russian 13-digit OGRN (`1`/`5`) or 15-digit OGRNIP (`3`) with official mod-11 / mod-13 check digit.
+    RuOgrn,
+    /// Ukrainian 8-digit EDRPOU with dual-range weighted mod-11 check digit.
+    UaEdrpou,
+    /// Ukrainian 10-digit RNOKPP (taxpayer ID) with signed weighted mod-11 check digit.
+    UaRnokpp,
+    /// European Union VAT number (all 27 member states + checksum validation for major states).
+    EuVat,
+    /// ISO 17442 20-character Legal Entity Identifier (LEI) with Mod 97-10 check digits.
+    Lei,
+    /// ISO 13616 International Bank Account Number (IBAN) with country length + Mod 97-10 check digits.
+    Iban,
+    /// ISO 9362 Business Identifier Code (BIC/SWIFT, 8 or 11 characters; canonicalizes trailing `XXX`).
+    Bic,
+    /// Dense L2-normalized embedding cosine similarity (`[-1.0, 1.0]`).
+    CosineVector,
 }
 
 impl ComparatorKind {
@@ -179,6 +197,24 @@ impl ComparatorKind {
             self,
             Self::NumericTolerance | Self::RelativeNumericTolerance | Self::DateToleranceDays | Self::GeoHaversineKm
         )
+    }
+
+    /// Map validated regional/financial ID comparators to their [`crate::validators::ValidatedIdKind`].
+    #[must_use]
+    pub const fn validated_id_kind(self) -> Option<crate::validators::ValidatedIdKind> {
+        use crate::validators::ValidatedIdKind;
+        match self {
+            Self::IinBin => Some(ValidatedIdKind::KzIinBin),
+            Self::RuInn => Some(ValidatedIdKind::RuInn),
+            Self::RuOgrn => Some(ValidatedIdKind::RuOgrn),
+            Self::UaEdrpou => Some(ValidatedIdKind::UaEdrpou),
+            Self::UaRnokpp => Some(ValidatedIdKind::UaRnokpp),
+            Self::EuVat => Some(ValidatedIdKind::EuVat),
+            Self::Lei => Some(ValidatedIdKind::Lei),
+            Self::Iban => Some(ValidatedIdKind::Iban),
+            Self::Bic => Some(ValidatedIdKind::Bic),
+            _ => None,
+        }
     }
 }
 
@@ -1064,6 +1100,16 @@ impl ModelSpec {
                         return Err(bad(format!("equi blocking rule '{}' requires at least one field", b.name())));
                     }
                     for f in fields {
+                        if matches!(f.normalizer, NormalizeMode::CjkLat | NormalizeMode::UnicodeTranslit)
+                            && !crate::transliterate::is_transliterate_enabled()
+                        {
+                            return Err(bad(format!(
+                                "blocking rule '{}' field '{}' uses {:?}, which requires building rmatch-core with --features transliterate",
+                                b.name(),
+                                f.column,
+                                f.normalizer
+                            )));
+                        }
                         if f.column.trim().is_empty() {
                             return Err(bad(format!(
                                 "equi blocking rule '{}' contains an empty column name",
@@ -1079,7 +1125,16 @@ impl ModelSpec {
                         }
                     }
                 }
-                BlockingRule::SortedNeighborhood { column, window, .. } => {
+                BlockingRule::SortedNeighborhood { column, normalizer, window, .. } => {
+                    if matches!(normalizer, NormalizeMode::CjkLat | NormalizeMode::UnicodeTranslit)
+                        && !crate::transliterate::is_transliterate_enabled()
+                    {
+                        return Err(bad(format!(
+                            "sorted_neighborhood rule '{}' uses {:?}, which requires building rmatch-core with --features transliterate",
+                            b.name(),
+                            normalizer
+                        )));
+                    }
                     if column.trim().is_empty() {
                         return Err(bad(format!("sorted_neighborhood rule '{}' column cannot be empty", b.name())));
                     }
@@ -1090,7 +1145,16 @@ impl ModelSpec {
                         )));
                     }
                 }
-                BlockingRule::MinHashLsh { column, num_hashes, bands, .. } => {
+                BlockingRule::MinHashLsh { column, normalizer, num_hashes, bands, .. } => {
+                    if matches!(normalizer, NormalizeMode::CjkLat | NormalizeMode::UnicodeTranslit)
+                        && !crate::transliterate::is_transliterate_enabled()
+                    {
+                        return Err(bad(format!(
+                            "minhash_lsh rule '{}' uses {:?}, which requires building rmatch-core with --features transliterate",
+                            b.name(),
+                            normalizer
+                        )));
+                    }
                     if column.trim().is_empty() {
                         return Err(bad(format!("minhash_lsh rule '{}' column cannot be empty", b.name())));
                     }
@@ -1113,6 +1177,14 @@ impl ModelSpec {
             return Err(bad("model must define at least one [[comparisons]] rule".to_string()));
         }
         for c in &self.comparisons {
+            if matches!(c.normalizer, NormalizeMode::CjkLat | NormalizeMode::UnicodeTranslit)
+                && !crate::transliterate::is_transliterate_enabled()
+            {
+                return Err(bad(format!(
+                    "comparison '{}' uses {:?}, which requires building rmatch-core with --features transliterate",
+                    c.name, c.normalizer
+                )));
+            }
             if c.name.trim().is_empty() || c.column.trim().is_empty() {
                 return Err(bad("comparison rule name and column cannot be empty".to_string()));
             }
@@ -1144,6 +1216,12 @@ impl ModelSpec {
                         return Err(bad(format!(
                             "comparison '{}' level '{}' threshold must be finite, got {}",
                             c.name, lv.label, t
+                        )));
+                    }
+                    if c.comparator == ComparatorKind::CosineVector && !(-1.0..=1.0).contains(&t) {
+                        return Err(bad(format!(
+                            "comparison '{}' (cosine_vector) level '{}' threshold must be in [-1.0, 1.0], got {t}",
+                            c.name, lv.label
                         )));
                     }
                     if let Some(pt) = prev_t {
