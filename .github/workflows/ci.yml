@@ -250,7 +250,7 @@ jobs:
       - name: Create virtualenv & install Python test dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip 'maturin>=1.7,<2.0' pytest pyarrow polars duckdb
+          .venv/bin/python -m pip install --upgrade pip 'maturin>=1.7,<2.0' pytest pyarrow polars duckdb numpy
       - name: Build extension & run pytest
         env:
           VIRTUAL_ENV: ${{ github.workspace }}/.venv
