@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+### Fixed
+- **DuckDB UDF Hardening & Packaging (`rmatch-py`)**:
+  - Hardened `rmatch.duckdb.register_udfs` with native scalar UDF fallback (full parity with Arrow UDFs across `rmatch_normalize`, `rmatch_validate_id`, and `rmatch_match_json`), narrow DuckDB error matching (never swallowing unrelated exceptions), and actionable `ImportError` when `numpy` is absent on DuckDB 2.0+; added `numpy>=1.24` to optional `[duckdb]`, `[all]`, and `[dev]` extras in `crates/rmatch-py/pyproject.toml` and CI `test-python`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
