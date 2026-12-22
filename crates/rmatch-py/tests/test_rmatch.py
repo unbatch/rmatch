@@ -305,3 +305,306 @@ def test_fluent_model_dsl_presets_golden_train_explain_and_batch(tmp_path: Path)
     assert res_no_gold.golden.num_rows == 0
     assert res_no_gold.clusters.num_rows == 4
 
+
+class _ProxyDuckDbConnection:
+    """Thin proxy around a real DuckDBPyConnection for intercepting `create_function`."""
+
+    def __init__(self, con: duckdb.DuckDBPyConnection, on_create: object) -> None:
+        self._con = con
+        self._on_create = on_create
+        self.calls: list[tuple[str, str | None]] = []
+
+    def create_function(self, name: str, func: object, *args: object, **kwargs: object) -> object:
+        self.calls.append((name, kwargs.get("type")))  # type: ignore[arg-type]
+        return self._on_create(self._con, name, func, *args, **kwargs)  # type: ignore[operator]
+
+    def __getattr__(self, item: str) -> object:
+        return getattr(self._con, item)
+
+
+def _run_duckdb_udf_parity_suite(con: duckdb.DuckDBPyConnection, max_json_bytes: int) -> dict[str, object]:
+    """Execute identical SQL queries exercising every registered UDF and return outputs for parity checks."""
+    norm_rows = con.sql(
+        """
+        SELECT
+            rmatch_normalize('НҰРЛАН АХМЕТОВ', 'kz_ru_lat'),
+            rmatch_normalize('ТОО "Астана-Строй"', 'opf_strip'),
+            rmatch_normalize('', 'lower_trim'),
+            rmatch_normalize(NULL, 'kz_ru_lat'),
+            rmatch_normalize('Нұрлан', NULL),
+            rmatch_normalize(NULL, NULL)
+        """
+    ).fetchall()
+
+    # Multi-row table test (exercises batching in Arrow path and row-by-row in Native path)
+    id_rows = con.sql(
+        """
+        SELECT k, v, rmatch_validate_id(k, v) AS ok
+        FROM (VALUES
+            ('kz_iin_bin', '900514300121'),
+            ('kz_iin_bin', '123456789012'),
+            ('kz_iin_bin', ''),
+            ('kz_iin_bin', NULL),
+            (NULL, '900514300121'),
+            (NULL, NULL)
+        ) AS t(k, v)
+        """
+    ).fetchall()
+
+    oversized_json = '{"name": "' + ("a" * (max_json_bytes + 1)) + '"}'
+    match_rows = con.sql(
+        """
+        SELECT payload, rmatch_match_json(payload) AS hits_json
+        FROM (VALUES
+            ('{"name": "NURLAN AKHMETOV", "dob": "1990-05-14", "city": "Astana"}'),
+            ('{"name": "Әлия Серікова", "dob": "1988-02-20", "city": "Алматы"}'),
+            (''),
+            ('   '),
+            (NULL),
+            ('{not valid json'),
+            ('[1, 2, 3]'),
+            ('{"name": NaN}'),
+            (?)
+        ) AS t(payload)
+        """,
+        params=[oversized_json],
+    ).fetchall()
+
+    return {"norm": norm_rows, "ids": id_rows, "match": match_rows}
+
+
+def test_duckdb_register_udfs_arrow_and_native_fallback_parity(tmp_path: Path, monkeypatch):
+    import json
+    import os
+    import re
+    import subprocess
+    import sys
+
+    import pytest
+    import rmatch.duckdb as rdb
+
+    tbl = pa.table(
+        {
+            "id": ["u0", "u1", "u2"],
+            "name": ["Нұрлан Ахметов", "Nurlan Akhmetov", "Әлия Серікова"],
+            "dob": ["1990-05-14", "14.05.1990", "1988-02-20"],
+            "city": ["Астана", "Astana", "Алматы"],
+        }
+    )
+    idx_path = tmp_path / "duckdb_udf.rmatch"
+    rmatch.dedupe(tbl, out_index_path=idx_path)
+
+    def _forward(con: duckdb.DuckDBPyConnection, name: str, func: object, *args: object, **kwargs: object):
+        return con.create_function(name, func, *args, **kwargs)
+
+    def _reject_arrow(con: duckdb.DuckDBPyConnection, name: str, func: object, *args: object, **kwargs: object):
+        if kwargs.get("type") == "arrow":
+            raise duckdb.InvalidInputException(
+                "Invalid Input Error: 'numpy' is required for this operation, but it wasn't installed"
+            )
+        return con.create_function(name, func, *args, **kwargs)
+
+    with rmatch.Index.open(idx_path, verify_mode="full") as idx:
+        # 1. Arrow fast-path (normal path when pyarrow + numpy are installed)
+        con_arrow = duckdb.connect()
+        try:
+            proxy_arrow = _ProxyDuckDbConnection(con_arrow, _forward)
+            rdb.register_udfs(proxy_arrow, index=idx, top_k=3, min_probability=0.5)  # type: ignore[arg-type]
+            assert proxy_arrow.calls == [
+                ("rmatch_normalize", "arrow"),
+                ("rmatch_validate_id", "arrow"),
+                ("rmatch_match_json", "arrow"),
+            ]
+            # Idempotent re-registration on Arrow path
+            rdb.register_udfs(proxy_arrow, index=idx, top_k=3, min_probability=0.5)  # type: ignore[arg-type]
+            arrow_results = _run_duckdb_udf_parity_suite(con_arrow, rdb._MAX_MATCH_JSON_BYTES)
+
+            # Invalid normalize mode and invalid ID kind propagate errors
+            with pytest.raises(duckdb.Error):
+                con_arrow.sql("SELECT rmatch_normalize('abc', 'bogus_mode')").fetchall()
+            with pytest.raises(duckdb.Error):
+                con_arrow.sql("SELECT rmatch_validate_id('bogus_kind', '123')").fetchall()
+
+            # Verify expected semantic values
+            assert arrow_results["norm"] == [
+                (
+                    rmatch.normalize_text("kz_ru_lat", "НҰРЛАН АХМЕТОВ"),
+                    "astana stroi",
+                    "",
+                    None,
+                    None,
+                    None,
+                )
+            ]
+            assert [row[2] for row in arrow_results["ids"]] == [True, False, False, None, None, None]
+            match_rows = arrow_results["match"]
+            assert len(json.loads(match_rows[0][1])) >= 1
+            assert len(json.loads(match_rows[1][1])) >= 1
+            assert match_rows[2][1] == "[]"
+            assert match_rows[3][1] == "[]"
+            assert match_rows[4][1] is None
+            assert match_rows[5][1] is None
+            assert match_rows[6][1] is None
+            assert match_rows[7][1] is None
+            assert match_rows[8][1] is None  # oversized JSON > _MAX_MATCH_JSON_BYTES
+
+            # top_k=0 returns "[]" in Arrow mode
+            rdb.register_udfs(proxy_arrow, index=idx, top_k=0, min_probability=0.5)  # type: ignore[arg-type]
+            assert con_arrow.sql("""SELECT rmatch_match_json('{"name": "Nurlan"}')""").fetchall() == [("[]",)]
+
+            # Calling register_udfs without index removes rmatch_match_json
+            rdb.register_udfs(proxy_arrow)  # type: ignore[arg-type]
+            with pytest.raises(duckdb.Error):
+                con_arrow.sql("SELECT rmatch_match_json('{}')").fetchall()
+        finally:
+            con_arrow.close()
+
+        # 2. Native scalar fallback (Arrow create_function raises numpy-required InvalidInputException)
+        con_native = duckdb.connect()
+        try:
+            proxy = _ProxyDuckDbConnection(con_native, _reject_arrow)
+            rdb.register_udfs(proxy, index=idx, top_k=3, min_probability=0.5)  # type: ignore[arg-type]
+            assert proxy.calls == [
+                ("rmatch_normalize", "arrow"),
+                ("rmatch_normalize", "native"),
+                ("rmatch_validate_id", "arrow"),
+                ("rmatch_validate_id", "native"),
+                ("rmatch_match_json", "arrow"),
+                ("rmatch_match_json", "native"),
+            ]
+
+            # Idempotent second registration in Native fallback mode
+            rdb.register_udfs(proxy, index=idx, top_k=3, min_probability=0.5)  # type: ignore[arg-type]
+            native_results = _run_duckdb_udf_parity_suite(con_native, rdb._MAX_MATCH_JSON_BYTES)
+
+            # 100% identical outputs between Arrow and Native fallback paths
+            assert native_results == arrow_results
+
+            # Invalid normalize mode and invalid ID kind raise errors identically
+            with pytest.raises(duckdb.Error):
+                con_native.sql("SELECT rmatch_normalize('abc', 'bogus_mode')").fetchall()
+            with pytest.raises(duckdb.Error):
+                con_native.sql("SELECT rmatch_validate_id('bogus_kind', '123')").fetchall()
+
+            # top_k=0 returns "[]" in Native fallback mode
+            rdb.register_udfs(proxy, index=idx, top_k=0, min_probability=0.5)  # type: ignore[arg-type]
+            assert con_native.sql("""SELECT rmatch_match_json('{"name": "Nurlan"}')""").fetchall() == [("[]",)]
+
+            # Calling register_udfs without index removes rmatch_match_json cleanly
+            rdb.register_udfs(proxy)  # type: ignore[arg-type]
+            with pytest.raises(duckdb.Error):
+                con_native.sql("SELECT rmatch_match_json('{}')").fetchall()
+        finally:
+            con_native.close()
+
+        # 2b. Closed-index error parity across Arrow and Native modes (both non-NULL and NULL inputs)
+        for mode_handler in (_forward, _reject_arrow):
+            con_closed = duckdb.connect()
+            idx_closed = rmatch.Index.open(idx_path, verify_mode="full")
+            try:
+                proxy_closed = _ProxyDuckDbConnection(con_closed, mode_handler)
+                rdb.register_udfs(proxy_closed, index=idx_closed, top_k=3, min_probability=0.5)  # type: ignore[arg-type]
+                idx_closed.close()
+                with pytest.raises(duckdb.Error, match="closed"):
+                    con_closed.sql("""SELECT rmatch_match_json('{"name": "Nurlan"}')""").fetchall()
+                with pytest.raises(duckdb.Error, match="closed"):
+                    con_closed.sql("SELECT rmatch_match_json(NULL)").fetchall()
+            finally:
+                idx_closed.close()
+                con_closed.close()
+
+        # 3. Missing pyarrow skips Arrow and registers native UDFs directly
+        con_no_pa = duckdb.connect()
+        try:
+            proxy_no_pa = _ProxyDuckDbConnection(con_no_pa, _forward)
+            monkeypatch.setattr(rdb, "_require_pyarrow", lambda: (_ for _ in ()).throw(ImportError("no pyarrow")))
+            rdb.register_udfs(proxy_no_pa, index=idx, top_k=3, min_probability=0.5)  # type: ignore[arg-type]
+            assert proxy_no_pa.calls == [
+                ("rmatch_normalize", "native"),
+                ("rmatch_validate_id", "native"),
+                ("rmatch_match_json", "native"),
+            ]
+            assert _run_duckdb_udf_parity_suite(con_no_pa, rdb._MAX_MATCH_JSON_BYTES) == arrow_results
+        finally:
+            con_no_pa.close()
+            monkeypatch.undo()
+
+        # 4. If BOTH Arrow and Native fail due to missing numpy (DuckDB >=1.2.2 / 2.0.1 C++ requirement),
+        #    register_udfs raises a clear ImportError with install guidance instead of raw InvalidInputException
+        con_no_np = duckdb.connect()
+        try:
+
+            def _always_missing_numpy(
+                con: duckdb.DuckDBPyConnection, name: str, func: object, *args: object, **kwargs: object
+            ):
+                raise duckdb.InvalidInputException(
+                    "Invalid Input Error: 'numpy' is required for this operation, but it wasn't installed"
+                )
+
+            proxy_no_np = _ProxyDuckDbConnection(con_no_np, _always_missing_numpy)
+            with pytest.raises(ImportError, match="numpy"):
+                rdb.register_udfs(proxy_no_np)  # type: ignore[arg-type]
+            assert proxy_no_np.calls == [
+                ("rmatch_normalize", "arrow"),
+                ("rmatch_normalize", "native"),
+            ]
+        finally:
+            con_no_np.close()
+
+        # Also test a fresh Python subprocess where numpy is unavailable before DuckDB caches imports
+        pkg_root = str(Path(rdb.__file__).resolve().parents[1])
+        sub_env = os.environ.copy()
+        existing_pp = sub_env.get("PYTHONPATH")
+        sub_env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.modules['numpy'] = None; "
+                    "import duckdb, rmatch.duckdb as rdb; "
+                    "con = duckdb.connect(); "
+                    "rdb.register_udfs(con)"
+                ),
+            ],
+            stdin=subprocess.DEVNULL,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert "ImportError" in proc.stderr and "rmatch.duckdb.register_udfs" in proc.stderr and "numpy" in proc.stderr
+
+        # 5. Unrelated errors in create_function MUST NOT be swallowed or trigger fallback
+        for err in (
+            duckdb.ConnectionException("Connection Error: Connection already closed"),
+            duckdb.ConnectionException("Connection Error: /data/arrow/db.duckdb closed"),
+            duckdb.ConnectionException("Connection Error: /data/numpy/db.duckdb required"),
+            duckdb.InvalidInputException("Invalid Input Error: Invalid parameter type"),
+            duckdb.InvalidInputException("Invalid Input Error: cannot narrow parameter type"),
+            duckdb.InvalidInputException("Invalid Input Error: Arrow UDF parameter count mismatch"),
+            ImportError("No module named 'some_other_pkg'"),
+            RuntimeError("unexpected internal error"),
+        ):
+            con_err = duckdb.connect()
+            try:
+
+                def _raise_err(
+                    con: duckdb.DuckDBPyConnection,
+                    name: str,
+                    func: object,
+                    *args: object,
+                    _err: Exception = err,
+                    **kwargs: object,
+                ):
+                    raise _err
+
+                proxy_err = _ProxyDuckDbConnection(con_err, _raise_err)
+                with pytest.raises(type(err), match=re.escape(str(err))):
+                    rdb.register_udfs(proxy_err)  # type: ignore[arg-type]
+                # Must fail on first arrow attempt without falling back to native
+                assert proxy_err.calls == [("rmatch_normalize", "arrow")]
+            finally:
+                con_err.close()
+

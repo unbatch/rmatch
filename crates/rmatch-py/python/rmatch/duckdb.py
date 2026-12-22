@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -30,6 +31,28 @@ __all__ = [
 ]
 
 _MAX_MATCH_JSON_BYTES: Final[int] = 256 * 1024
+_NUMPY_WORD_RE: Final[re.Pattern[str]] = re.compile(r"\bnumpy\b")
+_ARROW_WORD_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:pyarrow|arrow)\b")
+_ARROW_OR_NUMPY_WORD_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:pyarrow|arrow|numpy)\b")
+_NUMPY_UNAVAILABLE_TOKENS: Final[tuple[str, ...]] = (
+    "required",
+    "installed",
+    "import",
+    "not found",
+    "no module",
+)
+_ARROW_UNAVAILABLE_TOKENS: Final[tuple[str, ...]] = (
+    "required",
+    "installed",
+    "import",
+    "not found",
+    "not supported",
+    "unsupported",
+    "unavailable",
+    "not implemented",
+    "no module",
+    "halted",
+)
 _AUTO_ID_COLUMNS: Final[frozenset[str]] = frozenset({"id", "record_id", "rec_id", "key", "uid"})
 _KNOWN_NORMALIZE_MODES: Final[frozenset[str]] = frozenset(
     {
@@ -370,25 +393,91 @@ def _safe_parse_record_json(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _is_udf_registration_duckdb_error(
+    duckdb_mod: Any,
+    exc: BaseException,
+    *,
+    allow_not_implemented: bool = False,
+) -> bool:
+    invalid_cls = getattr(duckdb_mod, "InvalidInputException", None)
+    if isinstance(invalid_cls, type) and issubclass(invalid_cls, BaseException) and isinstance(exc, invalid_cls):
+        return True
+    if allow_not_implemented:
+        not_impl_cls = getattr(duckdb_mod, "NotImplementedException", None)
+        if isinstance(not_impl_cls, type) and issubclass(not_impl_cls, BaseException) and isinstance(exc, not_impl_cls):
+            return True
+    base_err_cls = getattr(duckdb_mod, "Error", None)
+    return isinstance(base_err_cls, type) and issubclass(base_err_cls, BaseException) and type(exc) is base_err_cls
+
+
+def _is_missing_numpy_error(duckdb_mod: Any, exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    if isinstance(exc, ImportError):
+        return bool(_NUMPY_WORD_RE.search(msg))
+    if not _is_udf_registration_duckdb_error(duckdb_mod, exc, allow_not_implemented=False):
+        return False
+    return bool(_NUMPY_WORD_RE.search(msg)) and any(tok in msg for tok in _NUMPY_UNAVAILABLE_TOKENS)
+
+
+def _is_arrow_udf_unavailable(duckdb_mod: Any, exc: BaseException) -> bool:
+    if _is_missing_numpy_error(duckdb_mod, exc):
+        return True
+    msg = str(exc).lower()
+    if isinstance(exc, ImportError):
+        return bool(_ARROW_OR_NUMPY_WORD_RE.search(msg))
+    if not _is_udf_registration_duckdb_error(duckdb_mod, exc, allow_not_implemented=True):
+        return False
+    if not _ARROW_WORD_RE.search(msg):
+        return False
+    not_impl_cls = getattr(duckdb_mod, "NotImplementedException", None)
+    if isinstance(not_impl_cls, type) and issubclass(not_impl_cls, BaseException) and isinstance(exc, not_impl_cls):
+        return True
+    return any(tok in msg for tok in _ARROW_UNAVAILABLE_TOKENS)
+
+
 def _replace_udf(
     duckdb_mod: Any,
     con: duckdb.DuckDBPyConnection,
     name: str,
-    func: Any,
+    arrow_func: Any | None,
+    native_func: Any,
     parameters: list[str],
     return_type: str,
 ) -> None:
     err_cls: type[BaseException] = getattr(duckdb_mod, "Error", RuntimeError)
     with suppress(err_cls):
         con.remove_function(name)
-    con.create_function(
-        name,
-        func,
-        parameters,
-        return_type,
-        type="arrow",
-        null_handling="special",
-    )
+    if arrow_func is not None:
+        try:
+            con.create_function(
+                name,
+                arrow_func,
+                parameters,
+                return_type,
+                type="arrow",
+                null_handling="special",
+            )
+            return
+        except Exception as exc:
+            if not _is_arrow_udf_unavailable(duckdb_mod, exc):
+                raise
+    try:
+        con.create_function(
+            name,
+            native_func,
+            parameters,
+            return_type,
+            type="native",
+            null_handling="special",
+        )
+    except Exception as native_exc:
+        if _is_missing_numpy_error(duckdb_mod, native_exc):
+            raise ImportError(
+                "numpy is required by DuckDB's Python UDF API (`create_function`) for "
+                "rmatch.duckdb.register_udfs; install with `pip install 'rmatch-py[duckdb]'` "
+                "or `pip install numpy`"
+            ) from native_exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -579,7 +668,11 @@ def register_udfs(
     min_probability: float = 0.5,
     group_by_cluster: bool = False,
 ) -> None:
-    """Register Arrow-vectorized ``rmatch`` SQL UDFs on a DuckDB connection (idempotent).
+    """Register ``rmatch`` SQL UDFs on a DuckDB connection (idempotent).
+
+    Prefers Arrow-vectorized (``type="arrow"``) UDFs when ``pyarrow`` and DuckDB Arrow
+    UDF support are available, and transparently falls back to scalar (``type="native"``)
+    Python UDFs with identical SQL signatures and ``NULL`` semantics otherwise.
 
     Registered functions:
     - ``rmatch_normalize(text VARCHAR, mode VARCHAR) -> VARCHAR``
@@ -588,7 +681,10 @@ def register_udfs(
       removed if ``index is None`` so stale closures do not linger)
     """
     duckdb_mod = _require_duckdb()
-    pa = _require_pyarrow()
+    try:
+        pa: Any | None = _require_pyarrow()
+    except ImportError:
+        pa = None
     if top_k < 0:
         raise ValueError("top_k must be >= 0")
     if not math.isfinite(min_probability) or not (0.0 <= min_probability <= 1.0):
@@ -596,80 +692,159 @@ def register_udfs(
     if index is not None:
         _check_index_open(index)
 
-    def _udf_normalize(text_col: Any, mode_col: Any) -> Any:
-        texts = text_col.to_pylist()
-        modes = mode_col.to_pylist()
-        out: list[str | None] = [
-            None if (text is None or mode is None) else _normalize_scalar(str(text), str(mode))
-            for text, mode in zip(texts, modes)
-        ]
-        return pa.array(out, type=pa.string())
+    def _udf_normalize_native(text: str | None, mode: str | None) -> str | None:
+        if text is None or mode is None:
+            return None
+        return _normalize_scalar(str(text), str(mode))
 
-    def _udf_validate_id(kind_col: Any, value_col: Any) -> Any:
-        kinds = kind_col.to_pylist()
-        values = value_col.to_pylist()
-        out: list[bool | None] = [
-            None if (kind is None or value is None) else _validate_id_scalar(str(kind), str(value))
-            for kind, value in zip(kinds, values)
-        ]
-        return pa.array(out, type=pa.bool_())
+    def _udf_validate_id_native(kind: str | None, value: str | None) -> bool | None:
+        if kind is None or value is None:
+            return None
+        return _validate_id_scalar(str(kind), str(value))
 
-    _replace_udf(duckdb_mod, con, "rmatch_normalize", _udf_normalize, ["VARCHAR", "VARCHAR"], "VARCHAR")
-    _replace_udf(duckdb_mod, con, "rmatch_validate_id", _udf_validate_id, ["VARCHAR", "VARCHAR"], "BOOLEAN")
+    arrow_normalize: Any | None = None
+    arrow_validate_id: Any | None = None
+    if pa is not None:
+        pa_mod = pa
+
+        def _udf_normalize_arrow(text_col: Any, mode_col: Any) -> Any:
+            texts = text_col.to_pylist()
+            modes = mode_col.to_pylist()
+            out: list[str | None] = [
+                None if (text is None or mode is None) else _normalize_scalar(str(text), str(mode))
+                for text, mode in zip(texts, modes)
+            ]
+            return pa_mod.array(out, type=pa_mod.string())
+
+        def _udf_validate_id_arrow(kind_col: Any, value_col: Any) -> Any:
+            kinds = kind_col.to_pylist()
+            values = value_col.to_pylist()
+            out: list[bool | None] = [
+                None if (kind is None or value is None) else _validate_id_scalar(str(kind), str(value))
+                for kind, value in zip(kinds, values)
+            ]
+            return pa_mod.array(out, type=pa_mod.bool_())
+
+        arrow_normalize = _udf_normalize_arrow
+        arrow_validate_id = _udf_validate_id_arrow
+
+    _replace_udf(
+        duckdb_mod,
+        con,
+        "rmatch_normalize",
+        arrow_normalize,
+        _udf_normalize_native,
+        ["VARCHAR", "VARCHAR"],
+        "VARCHAR",
+    )
+    _replace_udf(
+        duckdb_mod,
+        con,
+        "rmatch_validate_id",
+        arrow_validate_id,
+        _udf_validate_id_native,
+        ["VARCHAR", "VARCHAR"],
+        "BOOLEAN",
+    )
 
     if index is not None:
         bound_index = index
 
-        def _udf_match_json(record_json_col: Any) -> Any:
+        def _udf_match_json_native(record_json: str | None) -> str | None:
             _check_index_open(bound_index)
-            raw_rows = record_json_col.to_pylist()
-            out: list[str | None] = [None] * len(raw_rows)
-            batch_positions: list[int] = []
-            batch_records: list[dict[str, Any]] = []
+            if record_json is None:
+                return None
+            s = str(record_json).strip()
+            if not s:
+                return "[]"
+            try:
+                record = _safe_parse_record_json(s)
+            except (ValueError, TypeError, RecursionError):
+                return None
+            if top_k == 0:
+                hits: Any = []
+            elif callable(getattr(bound_index, "match", None)):
+                resp = bound_index.match(
+                    record,
+                    top_k=top_k,
+                    min_probability=min_probability,
+                    group_by_cluster=group_by_cluster,
+                )
+                hits = resp.get("hits", [])
+            else:
+                responses = bound_index.match_batch(
+                    [record],
+                    top_k=top_k,
+                    min_probability=min_probability,
+                    group_by_cluster=group_by_cluster,
+                )
+                hits = responses[0].get("hits", []) if responses else []
+            return json.dumps(hits, ensure_ascii=False, allow_nan=False)
 
-            for pos, item in enumerate(raw_rows):
-                if item is None:
-                    out[pos] = None
-                    continue
-                s = str(item).strip()
-                if not s:
-                    out[pos] = "[]"
-                    continue
-                try:
-                    record = _safe_parse_record_json(s)
-                except (ValueError, TypeError, RecursionError):
-                    out[pos] = None
-                    continue
-                batch_positions.append(pos)
-                batch_records.append(record)
+        arrow_match_json: Any | None = None
+        if pa is not None:
+            pa_mod = pa
 
-            if batch_records:
-                if top_k == 0:
-                    responses: list[dict[str, Any]] = [{"hits": []} for _ in batch_records]
-                elif callable(getattr(bound_index, "match_batch", None)):
-                    responses = bound_index.match_batch(
-                        batch_records,
-                        top_k=top_k,
-                        min_probability=min_probability,
-                        group_by_cluster=group_by_cluster,
-                    )
-                else:
-                    responses = [
-                        bound_index.match(
-                            rec,
+            def _udf_match_json_arrow(record_json_col: Any) -> Any:
+                _check_index_open(bound_index)
+                raw_rows = record_json_col.to_pylist()
+                out: list[str | None] = [None] * len(raw_rows)
+                batch_positions: list[int] = []
+                batch_records: list[dict[str, Any]] = []
+
+                for pos, item in enumerate(raw_rows):
+                    if item is None:
+                        out[pos] = None
+                        continue
+                    s = str(item).strip()
+                    if not s:
+                        out[pos] = "[]"
+                        continue
+                    try:
+                        record = _safe_parse_record_json(s)
+                    except (ValueError, TypeError, RecursionError):
+                        out[pos] = None
+                        continue
+                    batch_positions.append(pos)
+                    batch_records.append(record)
+
+                if batch_records:
+                    if top_k == 0:
+                        responses: list[dict[str, Any]] = [{"hits": []} for _ in batch_records]
+                    elif callable(getattr(bound_index, "match_batch", None)):
+                        responses = bound_index.match_batch(
+                            batch_records,
                             top_k=top_k,
                             min_probability=min_probability,
                             group_by_cluster=group_by_cluster,
                         )
-                        for rec in batch_records
-                    ]
-                for pos, resp in zip(batch_positions, responses):
-                    hits = resp.get("hits", [])
-                    out[pos] = json.dumps(hits, ensure_ascii=False, allow_nan=False)
+                    else:
+                        responses = [
+                            bound_index.match(
+                                rec,
+                                top_k=top_k,
+                                min_probability=min_probability,
+                                group_by_cluster=group_by_cluster,
+                            )
+                            for rec in batch_records
+                        ]
+                    for pos, resp in zip(batch_positions, responses):
+                        hits = resp.get("hits", [])
+                        out[pos] = json.dumps(hits, ensure_ascii=False, allow_nan=False)
 
-            return pa.array(out, type=pa.string())
+                return pa_mod.array(out, type=pa_mod.string())
 
-        _replace_udf(duckdb_mod, con, "rmatch_match_json", _udf_match_json, ["VARCHAR"], "VARCHAR")
+            arrow_match_json = _udf_match_json_arrow
+
+        _replace_udf(
+            duckdb_mod,
+            con,
+            "rmatch_match_json",
+            arrow_match_json,
+            _udf_match_json_native,
+            ["VARCHAR"],
+            "VARCHAR",
+        )
     else:
         err_cls: type[BaseException] = getattr(duckdb_mod, "Error", RuntimeError)
         with suppress(err_cls):
