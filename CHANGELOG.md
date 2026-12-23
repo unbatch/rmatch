@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
+### Security
+- Upgraded `unbatch-auth` to `v0.2.1` (`jsonwebtoken 10.4.0`, resolving `CVE-2026-25537` / `GHSA-h395-gr6q-cpjc`) in `rmatch-service --features enterprise-auth`.
+
+### Fixed
+- Hardened `rmatch-py` `_clean_scalar` against `O(2^d)` recursive JSON double-encoding, cyclic references, excessive nesting depth (`_MAX_NESTED_DEPTH = 32`), exponential shared-DAG node blowups (`_MAX_NESTED_NODES = 65_536`), and huge `Decimal` exponents; refreshed `README.md` and `docs/roadmap.md`.
+
 ## [0.2.1] - 2026-12-22
 
 ### Fixed

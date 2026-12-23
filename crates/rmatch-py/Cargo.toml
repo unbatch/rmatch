@@ -1,6 +1,6 @@
 [package]
 name = "rmatch-py"
-version = "0.2.1"
+version = "0.2.2"
 publish = false
 edition = "2024"
 rust-version = "1.100"
@@ -14,8 +14,8 @@ name = "_rmatch"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rmatch-core = { version = "0.2.1", path = "../rmatch-core", features = ["mmap"] }
-rmatch-io = { version = "0.2.1", path = "../rmatch-io" }
+rmatch-core = { version = "0.2.2", path = "../rmatch-core", features = ["mmap"] }
+rmatch-io = { version = "0.2.2", path = "../rmatch-io" }
 arrow-array = { version = "60.2", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60.2", default-features = false, features = ["ffi"] }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }

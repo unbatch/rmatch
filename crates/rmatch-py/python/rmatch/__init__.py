@@ -8,9 +8,10 @@ import json
 import math
 import numbers
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from . import _rmatch
 
@@ -25,6 +26,7 @@ __all__ = [
     "ModelBuilder",
     "ResolutionResult",
     "TrainResult",
+    "__version__",
     "dedupe",
     "explain",
     "link",
@@ -32,7 +34,6 @@ __all__ = [
     "train",
     "validate_id",
     "validate_iin_bin",
-    "__version__",
 ]
 
 
@@ -79,16 +80,24 @@ def _capsule_to_arrow_output(capsule: Any) -> Any:
             return wrapper
 
 
-def _clean_scalar(v: Any) -> Any:
+_MAX_NESTED_DEPTH = 32
+_MAX_NESTED_NODES = 65_536
+
+
+def _unwrap_scalar(v: Any) -> Any:
     if v is None:
-        return ""
+        return None
     # Unwrap NumPy / PyArrow scalar types (e.g., np.float32('nan'), np.int64, np.bool_)
     item_fn = getattr(v, "item", None)
     if callable(item_fn) and not isinstance(v, (dict, list, tuple, set, bytes, str)):
         try:
-            v = item_fn()
-        except Exception:
-            pass
+            return item_fn()
+        except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+            return v
+    return v
+
+
+def _clean_primitive(v: Any) -> Any:
     if v is None:
         return ""
     if isinstance(v, bool):
@@ -98,7 +107,10 @@ def _clean_scalar(v: Any) -> Any:
     if isinstance(v, Decimal):
         if not v.is_finite():
             return ""
-        return int(v) if v == v.to_integral_value() else float(v)
+        f = float(v)
+        if not math.isfinite(f):
+            return ""
+        return int(v) if v == v.to_integral_value() else f
     if isinstance(v, numbers.Real):
         f = float(v)
         if not math.isfinite(f):
@@ -108,19 +120,62 @@ def _clean_scalar(v: Any) -> Any:
         return f
     if isinstance(v, str):
         return v
-    if isinstance(v, (list, tuple)):
-        cleaned = [_clean_scalar(elem) for elem in v]
-        cleaned = [x for x in cleaned if x != ""]
-        return json.dumps(cleaned, ensure_ascii=False, allow_nan=False) if cleaned else ""
-    if isinstance(v, dict):
-        if not v:
-            return ""
-        cleaned_map = {str(k): _clean_scalar(val) for k, val in v.items()}
-        return json.dumps(cleaned_map, ensure_ascii=False, allow_nan=False)
     s = str(v)
     if s in ("<NA>", "NaT"):
         return ""
     return s
+
+
+def _clean_nested(
+    v: Any,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+    _nodes: list[int] | None = None,
+) -> Any:
+    if _nodes is None:
+        _nodes = [0]
+    _nodes[0] += 1
+    if _nodes[0] > _MAX_NESTED_NODES:
+        raise ValueError(f"nested value exceeds maximum element count of {_MAX_NESTED_NODES}")
+
+    v = _unwrap_scalar(v)
+    if isinstance(v, (list, tuple, dict)):
+        if _depth >= _MAX_NESTED_DEPTH:
+            raise ValueError(f"nested value exceeds maximum depth of {_MAX_NESTED_DEPTH}")
+        if _seen is None:
+            _seen = set()
+        obj_id = id(v)
+        if obj_id in _seen:
+            raise ValueError("cyclic reference detected in nested record value")
+        _seen.add(obj_id)
+        try:
+            if isinstance(v, (list, tuple)):
+                cleaned = [
+                    _clean_nested(elem, _depth=_depth + 1, _seen=_seen, _nodes=_nodes)
+                    for elem in v
+                ]
+                return [x for x in cleaned if x != ""]
+            return {
+                str(k): _clean_nested(val, _depth=_depth + 1, _seen=_seen, _nodes=_nodes)
+                for k, val in v.items()
+            }
+        finally:
+            _seen.remove(obj_id)
+    return _clean_primitive(v)
+
+
+def _clean_scalar(v: Any) -> Any:
+    v = _unwrap_scalar(v)
+    if isinstance(v, (list, tuple)):
+        cleaned = _clean_nested(v)
+        return json.dumps(cleaned, ensure_ascii=False, allow_nan=False) if cleaned else ""
+    if isinstance(v, dict):
+        if not v:
+            return ""
+        cleaned_map = _clean_nested(v)
+        return json.dumps(cleaned_map, ensure_ascii=False, allow_nan=False)
+    return _clean_primitive(v)
 
 
 def _clean_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -187,7 +242,7 @@ class Model:
         self._spec: dict[str, Any] = copy.deepcopy(dict(spec))
 
     @classmethod
-    def builder(cls, name: str = "custom") -> "Model":
+    def builder(cls, name: str = "custom") -> Model:
         """Create an empty custom model builder ready for `.block_*()` and `.compare()` calls."""
         return cls(
             {
@@ -208,50 +263,50 @@ class Model:
         )
 
     @classmethod
-    def person_global(cls) -> "Model":
+    def person_global(cls) -> Model:
         """Return the international person-resolution preset (first_name, surname, dob, email)."""
         return cls(json.loads(_rmatch.preset_model_json("person_global")))
 
     @classmethod
-    def person_kz(cls) -> "Model":
+    def person_kz(cls) -> Model:
         """Return the KZ/RU/Latin person-resolution preset (IIN/BIN cannot-link + Cyrillic/Latin)."""
         return cls(json.loads(_rmatch.preset_model_json("person_kz")))
 
     @classmethod
-    def company(cls) -> "Model":
+    def company(cls) -> Model:
         """Return the organization/company-resolution preset (OPF stripping + BIN + LSH/Monge-Elkan)."""
         return cls(json.loads(_rmatch.preset_model_json("company")))
 
     @classmethod
-    def product(cls) -> "Model":
+    def product(cls) -> Model:
         """Return the catalog/SKU product-resolution preset (brand + SKU + LSH + relative price)."""
         return cls(json.loads(_rmatch.preset_model_json("product")))
 
     @classmethod
-    def from_toml(cls, toml_str: str) -> "Model":
+    def from_toml(cls, toml_str: str) -> Model:
         """Parse and validate a `model.toml` string into a `Model`."""
         return cls(json.loads(_rmatch.model_toml_to_json(toml_str)))
 
     @classmethod
-    def from_dict(cls, spec: Mapping[str, Any]) -> "Model":
+    def from_dict(cls, spec: Mapping[str, Any]) -> Model:
         """Create a validated and normalized `Model` from a dictionary."""
         toml_str = cls(spec).to_toml()
         return cls(json.loads(_rmatch.model_toml_to_json(toml_str)))
 
-    def _clone(self) -> "Model":
+    def _clone(self) -> Model:
         return Model(self._spec)
 
-    def name(self, model_name: str) -> "Model":
+    def name(self, model_name: str) -> Model:
         out = self._clone()
         out._spec["name"] = str(model_name)
         return out
 
-    def id_column(self, column: str | None) -> "Model":
+    def id_column(self, column: str | None) -> Model:
         out = self._clone()
         out._spec["id_column"] = column
         return out
 
-    def display_column(self, column: str | None) -> "Model":
+    def display_column(self, column: str | None) -> Model:
         out = self._clone()
         out._spec["display_column"] = column
         return out
@@ -262,7 +317,7 @@ class Model:
         match: float | None = None,
         review: float | None = None,
         prior_lambda: float | None = None,
-    ) -> "Model":
+    ) -> Model:
         out = self._clone()
         if match is not None:
             out._spec["match_threshold"] = float(match)
@@ -272,7 +327,7 @@ class Model:
             out._spec["prior_lambda"] = float(prior_lambda)
         return out
 
-    def link_mode(self, mode: str) -> "Model":
+    def link_mode(self, mode: str) -> Model:
         """Set resolution mode (`'dedupe'` or `'link_only'`)."""
         norm = str(mode).strip().lower()
         if norm not in ("dedupe", "link_only"):
@@ -287,7 +342,7 @@ class Model:
         enabled: bool = True,
         cut_threshold: float | None = None,
         missing_edge_penalty: float | None = None,
-    ) -> "Model":
+    ) -> Model:
         out = self._clone()
         out._spec["anti_chaining"] = bool(enabled)
         if cut_threshold is not None:
@@ -303,7 +358,7 @@ class Model:
         *,
         normalizer: str = "kz_ru_lat",
         max_block_size: int = 1000,
-    ) -> "Model":
+    ) -> Model:
         """Append a composite equality blocking pass."""
         out = self._clone()
         parsed_fields: list[dict[str, Any]] = []
@@ -333,7 +388,7 @@ class Model:
         window: int = 8,
         max_block_size: int = 1000,
         stop_tokens: Sequence[str] = (),
-    ) -> "Model":
+    ) -> Model:
         """Append a Sorted Neighborhood Method (SNM) blocking pass."""
         out = self._clone()
         out._spec.setdefault("blocking", []).append(
@@ -360,7 +415,7 @@ class Model:
         shingle_k: int = 3,
         max_block_size: int = 1000,
         stop_tokens: Sequence[str] = (),
-    ) -> "Model":
+    ) -> Model:
         """Append a MinHash LSH banding blocking pass."""
         out = self._clone()
         out._spec.setdefault("blocking", []).append(
@@ -389,7 +444,7 @@ class Model:
         cannot_link_on_mismatch: bool = False,
         swap_column: str | None = None,
         alias_separator: str | None = None,
-    ) -> "Model":
+    ) -> Model:
         """Append a Fellegi-Sunter field comparison rule."""
         out = self._clone()
         rule: dict[str, Any] = {
@@ -413,7 +468,7 @@ class Model:
         strategy: str = "most_frequent",
         *,
         sources: Sequence[str] | None = None,
-    ) -> "Model":
+    ) -> Model:
         """Configure Golden Record survivorship for a column."""
         out = self._clone()
         entry: dict[str, Any] = {"strategy": strategy}
@@ -427,7 +482,7 @@ class Model:
         columns: Sequence[str],
         *,
         emit_cannot_link: bool | None = None,
-    ) -> "Model":
+    ) -> Model:
         """Configure shared `Attribute` nodes and optional `CANNOT_LINK` edges for `RGRAPH01` export."""
         out = self._clone()
         out._spec["rgraph_attribute_columns"] = [str(c) for c in columns]
@@ -442,7 +497,7 @@ class Model:
         """Validate this model via the Rust kernel and serialize to `model.toml`."""
         return str(_rmatch.model_json_to_toml(json.dumps(self._spec)))
 
-    def build(self) -> "Model":
+    def build(self) -> Model:
         """Validate this model specification via the Rust kernel and return `self`."""
         _ = self.to_toml()
         return self
@@ -496,8 +551,10 @@ class Explanation(dict[str, Any]):
             else "#dc2626"
         )
         rows = [
-            f"<tr><td><b>Prior</b></td><td>-</td><td>-</td><td>prior_lambda</td>"
-            f"<td style='text-align:right;font-family:monospace'>{prior_w:+.2f}</td></tr>"
+            (
+                "<tr><td><b>Prior</b></td><td>-</td><td>-</td><td>prior_lambda</td>"
+                f"<td style='text-align:right;font-family:monospace'>{prior_w:+.2f}</td></tr>"
+            )
         ]
         for step in self.get("steps", []):
             rule = html.escape(str(step.get("comparison", step.get("rule_name", ""))))
@@ -725,27 +782,27 @@ class Index:
         """Release the underlying memory-mapped RMATCH01 index handle."""
         self._native = None
 
-    def __enter__(self) -> "Index":
+    def __enter__(self) -> Index:  # noqa: PYI034
         self._require_open()
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
     @classmethod
-    def open(cls, path: PathArg, *, verify_mode: str = "structural") -> "Index":
+    def open(cls, path: PathArg, *, verify_mode: str = "structural") -> Index:
         return cls(_rmatch._NativeIndex.open(os.fspath(path), verify_mode=verify_mode))
 
     @classmethod
-    def open_bytes(cls, data: bytes, *, verify_mode: str = "structural") -> "Index":
+    def open_bytes(cls, data: bytes, *, verify_mode: str = "structural") -> Index:
         return cls(_rmatch._NativeIndex.open_bytes(data, verify_mode=verify_mode))
 
-    def warm(self) -> "Index":
+    def warm(self) -> Index:
         """Prefault all pages of the memory-mapped index into OS page cache."""
         self._require_open().warm()
         return self
 
-    def warm_hybrid(self) -> "Index":
+    def warm_hybrid(self) -> Index:
         """Advise `MADV_RANDOM` on large demand-paged sections and prefault compact hot fence/TF headers."""
         self._require_open().warm_hybrid()
         return self

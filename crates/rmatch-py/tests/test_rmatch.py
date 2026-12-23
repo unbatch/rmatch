@@ -608,3 +608,147 @@ def test_duckdb_register_udfs_arrow_and_native_fallback_parity(tmp_path: Path, m
             finally:
                 con_err.close()
 
+
+def test_clean_scalar_nested_json_no_double_encoding_and_dos_guards():
+    import datetime
+    import json
+    from decimal import Decimal
+
+    import pytest
+
+    class _NaSentinel:
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        def __str__(self) -> str:
+            return self._label
+
+    # Scalar preservation across all supported primitive types
+    assert rmatch._clean_scalar(None) == ""
+    assert rmatch._clean_scalar(True) is True
+    assert rmatch._clean_scalar(False) is False
+    assert rmatch._clean_scalar(0) == 0
+    assert rmatch._clean_scalar(42) == 42
+    assert rmatch._clean_scalar(42.0) == 42 and type(rmatch._clean_scalar(42.0)) is int
+    assert rmatch._clean_scalar(3.5) == 3.5
+    assert rmatch._clean_scalar(float("nan")) == ""
+    assert rmatch._clean_scalar(float("inf")) == ""
+    assert rmatch._clean_scalar(float("-inf")) == ""
+    assert rmatch._clean_scalar(Decimal("42.0")) == 42
+    assert rmatch._clean_scalar(Decimal("3.25")) == 3.25
+    assert rmatch._clean_scalar(Decimal("NaN")) == ""
+    assert rmatch._clean_scalar(Decimal("Infinity")) == ""
+    assert rmatch._clean_scalar(Decimal("1e500")) == ""
+    assert rmatch._clean_scalar(Decimal("1e1000000")) == ""
+    assert rmatch._clean_scalar(Decimal("-1e500")) == ""
+    assert rmatch._clean_scalar(Decimal("1" + "0" * 400 + ".5")) == ""
+    assert rmatch._clean_scalar("Нұрлан") == "Нұрлан"
+    assert rmatch._clean_scalar(b"abc") == "b'abc'"
+    assert rmatch._clean_scalar(datetime.date(1990, 5, 14)) == "1990-05-14"
+    assert rmatch._clean_scalar(datetime.datetime(1990, 5, 14, 12, 30, 0)) == "1990-05-14 12:30:00"
+    assert rmatch._clean_scalar(_NaSentinel("<NA>")) == ""
+    assert rmatch._clean_scalar(_NaSentinel("NaT")) == ""
+    assert rmatch._clean_scalar([]) == ""
+    assert rmatch._clean_scalar(()) == ""
+    assert rmatch._clean_scalar({}) == ""
+    assert rmatch._clean_scalar([None, "", float("nan")]) == ""
+
+    # Depth-2 nested dict: single JSON encoding with zero backslash doubling
+    d2 = {"b": {"a": "x"}}
+    s2 = rmatch._clean_scalar(d2)
+    assert isinstance(s2, str)
+    assert "\\" not in s2
+    assert json.loads(s2) == d2
+
+    # Depth-5 mixed nested dicts/lists/tuples round-trip cleanly via json.loads
+    d5 = {
+        "l1": {
+            "l2": [
+                {
+                    "l4": ("Нұрлан", 1, 2.0, Decimal("3.0"), True, None, float("nan"), {"l5": "leaf"}),
+                },
+                {"tags": [], "meta": {}},
+            ]
+        }
+    }
+    s5 = rmatch._clean_scalar(d5)
+    assert isinstance(s5, str)
+    assert "\\" not in s5
+    assert json.loads(s5) == {
+        "l1": {
+            "l2": [
+                {"l4": ["Нұрлан", 1, 2, 3, True, {"l5": "leaf"}]},
+                {"tags": [], "meta": {}},
+            ]
+        }
+    }
+
+    # Depth-25 nested dict stays strictly linear in byte length (< 512 bytes, never O(2^25))
+    d25: object = "x"
+    for _ in range(25):
+        d25 = {"a": d25}
+    s25 = rmatch._clean_scalar(d25)
+    assert isinstance(s25, str)
+    assert len(s25.encode("utf-8")) < 512
+    assert "\\" not in s25
+    assert json.loads(s25) == d25
+
+    # Exact max depth succeeds
+    d_max: object = "ok"
+    for _ in range(rmatch._MAX_NESTED_DEPTH):
+        d_max = {"k": d_max}
+    s_max = rmatch._clean_scalar(d_max)
+    assert json.loads(s_max) == d_max
+
+    # Excessive depth (> max_depth and > Python recursion limit) raises ValueError without RecursionError
+    d_over: object = "too_deep"
+    for _ in range(rmatch._MAX_NESTED_DEPTH + 1):
+        d_over = {"k": d_over}
+    with pytest.raises(ValueError, match="maximum depth"):
+        rmatch._clean_scalar(d_over)
+
+    d_extreme: object = "extreme"
+    for _ in range(2000):
+        d_extreme = {"k": d_extreme}
+    with pytest.raises(ValueError, match="maximum depth"):
+        rmatch._clean_scalar(d_extreme)
+
+    # Cyclic references (self-list, self-dict, mutual cycle) raise ValueError without RecursionError
+    cyc_list: list[object] = []
+    cyc_list.append(cyc_list)
+    with pytest.raises(ValueError, match="cyclic"):
+        rmatch._clean_scalar(cyc_list)
+
+    cyc_dict: dict[str, object] = {}
+    cyc_dict["self"] = cyc_dict
+    with pytest.raises(ValueError, match="cyclic"):
+        rmatch._clean_scalar(cyc_dict)
+
+    mut_a: dict[str, object] = {}
+    mut_b: dict[str, object] = {"a": mut_a}
+    mut_a["b"] = mut_b
+    with pytest.raises(ValueError, match="cyclic"):
+        rmatch._clean_scalar(mut_a)
+
+    # Non-cyclic shared references (small DAG) are allowed and serialize cleanly
+    shared_leaf = {"name": "Nurlan"}
+    assert json.loads(rmatch._clean_scalar([shared_leaf, shared_leaf])) == [shared_leaf, shared_leaf]
+
+    # Exponential shared-reference DAG within max_depth is bounded by node count (no O(2^d) hang)
+    dag: object = "v"
+    for _ in range(30):
+        dag = [dag, dag]
+    with pytest.raises(ValueError, match="maximum element count"):
+        rmatch._clean_scalar(dag)
+
+    # End-to-end explain() accepts nested dicts cleanly and rejects cyclic/deep records with ValueError
+    model = rmatch.Model.person_global()
+    expl = rmatch.explain(
+        {"first_name": "Nurlan", "surname": "Akhmetov", "meta": {"b": {"a": "x"}}},
+        {"first_name": "Nurlan", "surname": "Akhmetov", "meta": {"b": {"a": "x"}}},
+        model=model,
+    )
+    assert expl["decision"] in ("match", "possible_match", "non_match")
+    with pytest.raises(ValueError, match="cyclic"):
+        rmatch.explain({"first_name": "Nurlan", "meta": cyc_dict}, {"first_name": "Nurlan"}, model=model)
+

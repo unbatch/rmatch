@@ -577,7 +577,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rmatch-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "memmap2",
  "serde",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "rmatch-io"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "rmatch-py"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
