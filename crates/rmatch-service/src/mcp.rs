@@ -1,6 +1,8 @@
 //! Native Model Context Protocol (MCP) JSON-RPC 2.0 dispatcher shared by HTTP `POST /mcp`
 //! and stdio `rmatch-mcp`.
 
+use std::sync::Arc;
+
 use rmatch_core::index::RmatchIndex;
 use rmatch_core::scoring::{explain_record_maps_tf, json_value_to_record_map};
 use rmatch_core::storage::ClusterId;
@@ -15,29 +17,108 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// which MUST NOT receive a response body per the JSON-RPC 2.0 and MCP specifications.
 #[must_use]
 pub fn handle_mcp_request(index: &RmatchIndex, req: &Value) -> Option<Value> {
+    handle_mcp_request_inner(req, |opt_name| match opt_name {
+        None => Ok(index),
+        Some(name) => Err(format!("named index '{name}' is not available in single-index mode")),
+    })
+}
+
+/// Handle a single JSON-RPC 2.0 MCP request across a multi-index registry.
+///
+/// When `arguments.index` is omitted, `resolve_index(None)` selects the default index.
+#[must_use]
+pub fn handle_mcp_request_multi<F>(req: &Value, resolve_index: F) -> Option<Value>
+where
+    F: FnOnce(Option<&str>) -> Result<Arc<RmatchIndex>, String>,
+{
     let id_opt = req.get("id");
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         let id = id_opt.cloned().unwrap_or(Value::Null);
         return Some(json_rpc_error(&id, -32600, "Invalid Request: missing method"));
     };
-    // Per JSON-RPC 2.0 §4.1 and MCP, any valid request without an `id` member is a notification
-    // and MUST NOT receive a response body.
     let id = id_opt?.clone();
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let resp = match method {
-        "initialize" => json!({
+        "initialize" => initialize_response(&id),
+        "notifications/initialized" | "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tool_definitions() } }),
+        "tools/call" => {
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return Some(json_rpc_error(&id, -32602, "tools/call requires params.name"));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let opt_index = match args.get("index") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return Some(tool_result_response(&id, Err("'index' must be a string".to_string())));
+                }
+            };
+            let out = resolve_index(opt_index).and_then(|idx| dispatch_tool(&idx, tool_name, &args));
+            tool_result_response(&id, out)
+        }
+        other => json_rpc_error(&id, -32601, &format!("Method not found: {other}")),
+    };
+    Some(resp)
+}
+
+fn initialize_response(id: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "rmatch-mcp",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+}
+
+fn tool_result_response(id: &Value, outcome: Result<Value, String>) -> Value {
+    match outcome {
+        Ok(payload) => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "rmatch-mcp",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                }],
+                "isError": false
             }
         }),
+        Err(msg) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": msg
+                }],
+                "isError": true
+            }
+        }),
+    }
+}
+
+fn handle_mcp_request_inner<'a, F>(req: &Value, resolve_index: F) -> Option<Value>
+where
+    F: FnOnce(Option<&str>) -> Result<&'a RmatchIndex, String>,
+{
+    let id_opt = req.get("id");
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        let id = id_opt.cloned().unwrap_or(Value::Null);
+        return Some(json_rpc_error(&id, -32600, "Invalid Request: missing method"));
+    };
+    let id = id_opt?.clone();
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let resp = match method {
+        "initialize" => initialize_response(&id),
         "notifications/initialized" | "ping" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -55,37 +136,24 @@ pub fn handle_mcp_request(index: &RmatchIndex, req: &Value) -> Option<Value> {
                 return Some(json_rpc_error(&id, -32602, "tools/call requires params.name"));
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_tool(index, tool_name, &args) {
-                Ok(payload) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                        }],
-                        "isError": false
-                    }
-                }),
-                Err(msg) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": msg
-                        }],
-                        "isError": true
-                    }
-                }),
-            }
+            let opt_index = match args.get("index") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return Some(tool_result_response(&id, Err("'index' must be a string".to_string())));
+                }
+            };
+            let out = resolve_index(opt_index).and_then(|idx| dispatch_tool(idx, tool_name, &args));
+            tool_result_response(&id, out)
         }
         other => json_rpc_error(&id, -32601, &format!("Method not found: {other}")),
     };
     Some(resp)
 }
 
-fn tool_definitions() -> Value {
+/// Return the JSON array of frozen v1.0 MCP tool definitions advertised by `tools/list`.
+#[must_use]
+pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "rmatch_match",
@@ -93,6 +161,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" },
                     "record": { "type": "object", "additionalProperties": true },
                     "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
                     "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
@@ -107,6 +176,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" },
                     "records": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
                     "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
                     "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
@@ -121,6 +191,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" },
                     "left_id": { "type": "string" },
                     "right_id": { "type": "string" },
                     "record_a": { "type": "object", "additionalProperties": true },
@@ -133,7 +204,10 @@ fn tool_definitions() -> Value {
             "description": "Fetch an indexed source record and its resolved cluster metadata by record_key or numeric record_id.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "id": { "type": "string" } },
+                "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" },
+                    "id": { "type": "string" }
+                },
                 "required": ["id"]
             }
         },
@@ -142,7 +216,10 @@ fn tool_definitions() -> Value {
             "description": "Fetch all member records and confidence score for a resolved entity cluster_id.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "cluster_id": { "type": "integer" } },
+                "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" },
+                    "cluster_id": { "type": "integer" }
+                },
                 "required": ["cluster_id"]
             }
         },
@@ -152,6 +229,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" },
                     "limit": { "type": "integer", "default": 25 },
                     "min_size": { "type": "integer", "default": 2 }
                 }
@@ -160,7 +238,12 @@ fn tool_definitions() -> Value {
         {
             "name": "rmatch_stats",
             "description": "Return index provenance, record/cluster counts, blocking index telemetry, and Fellegi-Sunter model metadata.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": { "type": "string", "description": "Optional named index on multi-index servers (defaults to default_index)" }
+                }
+            }
         }
     ])
 }

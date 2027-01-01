@@ -53,6 +53,7 @@ pub mod index;
 pub mod model;
 pub mod normalize;
 pub mod pipeline;
+pub mod pprl;
 pub mod region;
 pub mod rgraph_export;
 pub mod scoring;

@@ -1,5 +1,7 @@
 //! `rmatch-mcp`: Stdio JSON-RPC 2.0 MCP server over an `RMATCH01` index file.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;

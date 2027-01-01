@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/unbatch/rmatch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/unbatch/rmatch/ci.yml?branch=main&label=ci&style=flat-square&labelColor=101418" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v0.2.2-ff5a1f?style=flat-square&labelColor=101418" alt="Release v0.2.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v1.0.0-ff5a1f?style=flat-square&labelColor=101418" alt="Release v1.0.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-ff5a1f?style=flat-square&labelColor=101418" alt="Rust 1.100+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-ff5a1f?style=flat-square&labelColor=101418" alt="Apache-2.0"></a>
 </p>
@@ -17,7 +17,7 @@ Every match decision is backed by an explainable Fellegi-Sunter log-odds breakdo
 - **Multilingual normalization and anti-chaining clustering**: 13 built-in normalizers (cross-script Cyrillic, Qazaq Latin 2021, and ICAO/SWIFT folding, legal-form stripping, and mod-11 Kazakhstan IIN/BIN validation) and 13 string, numeric, date, and geo comparators. Correlation clustering breaks weak chaining bridges without splitting real entities, then produces canonical Golden Records with field lineage.
 - **Bounded-RAM batch scale (`--external`)**: streams multi-file Parquet, CSV, TSV, and JSONL inputs through disk-backed merge-sort, partitioned blocking, and streaming index writers. Tested at **10M rows in `1.15 GiB` private RAM** (`3.13 GiB` single-file index), with `u32` record IDs scaling up to `4.29B` rows on one NVMe host.
 - **Sub-millisecond `RMATCH01` serving and `rgraph` export**: opens a single CRC32C-verified index via `mmap` in **`< 0.4 ms`** (`87–182 µs` p50 grouped lookups with zero-copy TF tables and 4 KiB page fences), or streams resolved entities straight into an `RGRAPH01` graph via `--emit-rgraph`.
-- **Service, CLI, MCP, and language bindings**: includes the `rmatch` CLI (10 commands), the `rmatchd` HTTP/1.1 daemon (read/admin Bearer auth, batch matching, atomic hot-reload, Prometheus metrics, OpenAPI 3.1, embedded Explorer UI), native MCP (`POST /mcp` and stdio `rmatch-mcp`), plus Python (zero-copy Arrow for PyArrow, Polars, and DuckDB), C-ABI, Go, and browser WebAssembly bindings.
+- **Service, CLI, MCP, PPRL, and language bindings**: includes the `rmatch` CLI (11 commands, including `export-review` for Steward active learning), the `rmatchd` HTTP/1.1 daemon (multi-index `/v1/indexes/{name}/...` routing, verified R2/S3 `/admin/sync`, read/admin Bearer & `unbatch-auth` enterprise auth, batch matching, atomic hot-reload, Prometheus metrics, OpenAPI 3.1, embedded Explorer UI), native MCP (`POST /mcp` and stdio `rmatch-mcp`), `rmatch_core::pprl` privacy-preserving HMAC/Bloom linkage, plus Python (zero-copy Arrow for PyArrow, Polars, and DuckDB), 24-symbol C-ABI, Go, and browser WebAssembly bindings. See [`docs/compatibility-v1.md`](docs/compatibility-v1.md) for the frozen `v1.0` contract.
 
 ---
 
@@ -128,7 +128,7 @@ All measurements run on a single host (`Intel x86_64`, 32 logical cores, 256 GiB
 |---|---|---|
 | [`crates/rmatch-core`](crates/rmatch-core/README.md) | Core in-memory and `--external` ER engine, normalizers, Fellegi-Sunter scoring, EM, clustering, `RMATCH01` index, and `RGRAPH01` export | Optional `memmap2` (`wasm32`-ready with `--no-default-features`), `serde`, `serde_json`, `toml` |
 | [`crates/rmatch-io`](crates/rmatch-io/README.md) | Multi-file streaming Parquet, Arrow `RecordBatch`, CSV, TSV, and JSONL ingest and export | `rmatch-core`, `parquet`, `arrow-array`, `arrow-schema` |
-| [`crates/rmatch-cli`](crates/rmatch-cli/README.md) | Standalone `rmatch` CLI (10 commands: `train`, `dedupe`, `link`, `build-index`, `match`, `eval`, `inspect`, `explain`, `report`, `bench`) | `rmatch-core`, `rmatch-io` |
+| [`crates/rmatch-cli`](crates/rmatch-cli/README.md) | Standalone `rmatch` CLI (11 commands: `train`, `dedupe`, `link`, `build-index`, `match`, `eval`, `inspect`, `explain`, `report`, `export-review`, `bench`) | `rmatch-core`, `rmatch-io` |
 | [`crates/rmatch-service`](crates/rmatch-service/README.md) | `rmatchd` HTTP/1.1 matching daemon (Bearer auth, batch API, hot-reload, Prometheus, OpenAPI 3.1, Explorer UI) and MCP server (`rmatch-mcp`) | `rmatch-core`, `axum`, `tokio`, `serde`, `serde_json`, `toml` |
 | [`crates/rmatch-ffi`](crates/rmatch-ffi/README.md) | 24-symbol flat C-ABI (`cdylib` + [`include/rmatch.h`](crates/rmatch-ffi/include/rmatch.h)) | `rmatch-core`, `serde_json` |
 | [`crates/rmatch-wasm`](crates/rmatch-wasm/README.md) | `wasm-bindgen` browser engine (`wasm32-unknown-unknown`) and client-side CSV deduplicator demo | `rmatch-core` (`default-features = false`), `wasm-bindgen` |

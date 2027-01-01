@@ -731,19 +731,42 @@ mod runtime {
             detail: &str,
             ip: Option<String>,
         ) {
+            self.audit_admin_action(identity, "reload", outcome_ok, detail, ip).await;
+        }
+
+        /// Emit a structured SIEM audit event for an administrative `/admin/sync` operation
+        /// performed by `identity`.
+        pub async fn audit_admin_sync(
+            &self,
+            identity: &ResolvedRmatchIdentity,
+            outcome_ok: bool,
+            detail: &str,
+            ip: Option<String>,
+        ) {
+            self.audit_admin_action(identity, "sync", outcome_ok, detail, ip).await;
+        }
+
+        async fn audit_admin_action(
+            &self,
+            identity: &ResolvedRmatchIdentity,
+            action: &str,
+            outcome_ok: bool,
+            detail: &str,
+            ip: Option<String>,
+        ) {
             let trimmed_detail = detail.trim();
             let (event_type, outcome, severity, reason) = if outcome_ok {
                 let r = if trimmed_detail.is_empty() {
-                    "admin_reload".to_string()
+                    format!("admin_{action}")
                 } else {
-                    format!("admin_reload:{trimmed_detail}")
+                    format!("admin_{action}:{trimmed_detail}")
                 };
                 (AuditEventType::AuthLoginOk, AuditOutcome::Success, 4, r)
             } else {
                 let r = if trimmed_detail.is_empty() {
-                    "admin_reload_failed".to_string()
+                    format!("admin_{action}_failed")
                 } else {
-                    format!("admin_reload_failed:{trimmed_detail}")
+                    format!("admin_{action}_failed:{trimmed_detail}")
                 };
                 (AuditEventType::AuthAccessDenied, AuditOutcome::Failure, 6, r)
             };
@@ -753,7 +776,7 @@ mod runtime {
                 .with_method(method)
                 .with_ip(ip)
                 .with_reason(reason)
-                .with_detail("admin_action", "reload");
+                .with_detail("admin_action", action);
             if !trimmed_detail.is_empty() {
                 ev = ev.with_detail("detail", trimmed_detail);
             }

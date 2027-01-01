@@ -376,3 +376,233 @@ fn cli_external_glob_eval_match_and_semi_supervised_train() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_export_review_jsonl_csv_and_formula_guard() {
+    let tmp = std::env::temp_dir().join(format!("rmatch_cli_export_review_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Craft a dataset with borderline pairs AND formula-injection payloads in IDs/names.
+    let csv_path = tmp.join("borderline.csv");
+    fs::write(
+        &csv_path,
+        "id,name,iin_bin,dob,phone,city\n\
+         =CMD|' /C calc'!A0,Нұрлан Ахметов,,1990-05-14,,Астана\n\
+         +r2,Nurlan Akhmetov,,1990-05-15,,Астана\n\
+         r3,Алия Серикова,,1988-02-20,+7 702 111 22 33,Алматы\n\
+         r4,Aliya Serikova,,1988-02-20,+7 702 111 22 33,Almaty\n",
+    )
+    .unwrap();
+
+    // 1. Export JSONL with wide band [0.05, 0.9999] so borderline pair is captured with full Waterfall.
+    let out_jsonl = tmp.join("review.jsonl");
+    let st = Command::new(rmatch_bin())
+        .args([
+            "export-review",
+            "--input",
+            csv_path.to_str().unwrap(),
+            "--preset",
+            "person_kz",
+            "--min-prob",
+            "0.05",
+            "--max-prob",
+            "0.9999",
+            "--out",
+            out_jsonl.to_str().unwrap(),
+            "--strategy",
+            "uncertainty",
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "export-review JSONL failed: {}", String::from_utf8_lossy(&st.stderr));
+    let jsonl_raw = fs::read_to_string(&out_jsonl).unwrap();
+    let lines: Vec<&str> = jsonl_raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!lines.is_empty(), "expected at least 1 review pair in JSONL");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert!(first["waterfall"]["steps"].is_array(), "missing Waterfall steps: {first}");
+    assert!(first["is_match"].is_null(), "is_match placeholder should be null for Steward review");
+
+    // 2. Export CSV and verify CSV Formula Injection payloads are neutralized with leading `'`.
+    let out_csv = tmp.join("review.csv");
+    let st = Command::new(rmatch_bin())
+        .args([
+            "export-review",
+            "--input",
+            csv_path.to_str().unwrap(),
+            "--preset",
+            "person_kz",
+            "--min-prob",
+            "0.05",
+            "--max-prob",
+            "0.9999",
+            "--out",
+            out_csv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "export-review CSV failed: {}", String::from_utf8_lossy(&st.stderr));
+    let csv_raw = fs::read_to_string(&out_csv).unwrap();
+    assert!(csv_raw.starts_with("left_id,right_id,is_match,decision,match_probability,match_weight,prior_log2_odds,waterfall_summary,waterfall_json"));
+    assert!(
+        csv_raw.contains("\"'=CMD|' /C calc'!A0\"") && csv_raw.contains("\"'+r2\""),
+        "formula payloads must be neutralized with single-quote prefix in CSV: {csv_raw}"
+    );
+    assert!(!csv_raw.contains("\n=CMD"), "raw unguarded formula cell leaked in CSV");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_export_review_steward_train_roundtrip_and_errors() {
+    let tmp = std::env::temp_dir().join(format!("rmatch_cli_export_train_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Steward annotates exported review CSV (filling `is_match = 1`) and feeds it back to `rmatch train --labels`.
+    let plain_csv = tmp.join("plain_review_input.csv");
+    fs::write(
+        &plain_csv,
+        "id,name,iin_bin,dob,phone,city\n\
+         r1,Нұрлан Ахметов,,1990-05-14,,Астана\n\
+         r2,Nurlan Akhmetov,,1990-05-15,,Астана\n\
+         r3,Алия Серикова,,1988-02-20,+7 702 111 22 33,Алматы\n\
+         r4,Динара Исаева,,1992-07-01,+7 705 999 88 77,Шымкент\n",
+    )
+    .unwrap();
+    let plain_review_csv = tmp.join("plain_review.csv");
+    let st = Command::new(rmatch_bin())
+        .args([
+            "export-review",
+            "--input",
+            plain_csv.to_str().unwrap(),
+            "--preset",
+            "person_kz",
+            "--min-prob",
+            "0.05",
+            "--max-prob",
+            "0.9999",
+            "--out",
+            plain_review_csv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "plain export-review failed: {}", String::from_utf8_lossy(&st.stderr));
+    let review_text = fs::read_to_string(&plain_review_csv).unwrap();
+    let mut annotated_lines = Vec::new();
+    for (i, line) in review_text.lines().enumerate() {
+        if i == 0 {
+            annotated_lines.push(line.to_string());
+        } else {
+            annotated_lines.push(line.replacen(",,", ",1,", 1));
+        }
+    }
+    let annotated_path = tmp.join("annotated_review.csv");
+    fs::write(&annotated_path, annotated_lines.join("\n") + "\n").unwrap();
+    let trained_from_review = tmp.join("trained_from_review.toml");
+    let st = Command::new(rmatch_bin())
+        .args([
+            "train",
+            "--input",
+            plain_csv.to_str().unwrap(),
+            "--preset",
+            "person_kz",
+            "--labels",
+            annotated_path.to_str().unwrap(),
+            "--out",
+            trained_from_review.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "rmatch train --labels with Steward-annotated export-review CSV failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(trained_from_review.exists());
+
+    // Invalid probability bounds (min > max) fail cleanly.
+    let bad_out = tmp.join("bad.jsonl");
+    let st = Command::new(rmatch_bin())
+        .args([
+            "export-review",
+            "--input",
+            plain_csv.to_str().unwrap(),
+            "--min-prob",
+            "0.9",
+            "--max-prob",
+            "0.2",
+            "--out",
+            bad_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!st.status.success(), "min_prob > max_prob must fail");
+
+    // Reject directory as --out destination.
+    let st = Command::new(rmatch_bin())
+        .args([
+            "export-review",
+            "--input",
+            plain_csv.to_str().unwrap(),
+            "--format",
+            "jsonl",
+            "--out",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!st.status.success(), "directory destination must be rejected");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_export_review_below_model_review_threshold_exports_pairs() {
+    let tmp = std::env::temp_dir().join(format!("rmatch_cli_export_low_band_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Two records sharing the same city & similar name prefix (blocked together) but different DOB/phone,
+    // yielding a low-to-moderate match probability strictly below `person_kz.review_threshold` (0.50).
+    let csv_path = tmp.join("low_band.csv");
+    fs::write(
+        &csv_path,
+        "id,name,iin_bin,dob,phone,city\n\
+         r1,Нұрлан Ахметов,,1990-05-14,+7 701 111 11 11,Астана\n\
+         r2,Нұрлан Ахметжан,,1982-11-28,+7 702 999 88 77,Астана\n",
+    )
+    .unwrap();
+
+    let out_jsonl = tmp.join("low_band_review.jsonl");
+    let st = Command::new(rmatch_bin())
+        .args([
+            "export-review",
+            "--input",
+            csv_path.to_str().unwrap(),
+            "--preset",
+            "person_kz",
+            "--min-prob",
+            "0.0001",
+            "--max-prob",
+            "0.45",
+            "--out",
+            out_jsonl.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "export-review below model.review_threshold failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let raw = fs::read_to_string(&out_jsonl).unwrap();
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected pair below model.review_threshold (0.50) to be exported, got: {raw}");
+    let row: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let p = row["match_probability"].as_f64().unwrap();
+    assert!((0.0001..0.45).contains(&p), "exported probability {p} out of [0.0001, 0.45)");
+    assert_eq!(row["decision"], "non_match", "Waterfall decision must preserve original model thresholds");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

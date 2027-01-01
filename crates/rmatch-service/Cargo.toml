@@ -32,19 +32,24 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+sha2 = { version = "0.11", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1.45", default-features = false, features = [
     "rt-multi-thread",
     "net",
     "signal",
     "sync",
+    "time",
     "macros",
 ] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-unbatch-auth = { version = "0.2.1", git = "https://github.com/unbatch/unbatch-auth", tag = "v0.2.1", default-features = false, features = ["local", "oidc", "ldap", "api-tokens", "cef", "redb", "axum"], optional = true }
+unbatch-auth = { version = "0.3.0", git = "https://github.com/unbatch/unbatch-auth", tag = "v0.2.1", default-features = false, features = ["local", "oidc", "ldap", "api-tokens", "cef", "redb", "axum"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1.45", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { version = "1.45", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 [lints]
 workspace = true

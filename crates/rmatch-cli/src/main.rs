@@ -1,11 +1,15 @@
-//! `rmatch` CLI: train, dedupe, link, build-index, match, eval, inspect, explain, report, bench.
+//! `rmatch` CLI: train, dedupe, link, build-index, match, eval, inspect, explain, report, export-review, bench.
+
+#![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rmatch_core::external::{
@@ -46,9 +50,10 @@ COMMANDS:
   match        Query an RMATCH01 index with a single --record JSON or streaming JSONL batch (stdin/--input)
   eval         Compute O(N) Pairwise & B-cubed Precision/Recall/F1 comparing predicted clusters against ground truth
   inspect      Inspect an RMATCH01 index header, sections, and optional CRC32C verification
-  explain      Print Waterfall JSON explanation for two indexed records or two inline JSON records
-  report       Generate a self-contained air-gapped HTML report from an RMATCH01 index
-  bench        Run reproducible synthetic KZ/RU/Lat accuracy (F1) + throughput + RMATCH01 benchmark (optional --external)
+  explain        Print Waterfall JSON explanation for two indexed records or two inline JSON records
+  report         Generate a self-contained air-gapped HTML report from an RMATCH01 index
+  export-review  Export borderline POSSIBLE_MATCH pairs with Waterfall weights (JSONL/CSV) for Steward active learning
+  bench          Run reproducible synthetic KZ/RU/Lat accuracy (F1) + throughput + RMATCH01 benchmark (optional --external)
 
 OPTIONS:
   -h, --help     Print help
@@ -77,6 +82,7 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[1..]),
         "explain" => cmd_explain(&args[1..]),
         "report" => cmd_report(&args[1..]),
+        "export-review" => cmd_export_review(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         other => {
             Err(io::Error::new(ErrorKind::InvalidInput, format!("unknown subcommand '{other}'. Run `rmatch --help`.")))
@@ -1425,6 +1431,418 @@ fn cmd_report(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+static REVIEW_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ReviewTempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl ReviewTempFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReviewTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Escape a user-derived CSV cell while neutralizing CSV Formula Injection (DDE / spreadsheet
+/// formulas starting with `=`, `+`, `-`, `@`, `\t`, `\r`, or whitespace-padded equivalents).
+fn csv_formula_safe_cell(val: &str) -> String {
+    let trimmed_start = val.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let needs_formula_guard =
+        val.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) || trimmed_start.starts_with(['=', '+', '-', '@']);
+    let neutralized: std::borrow::Cow<'_, str> =
+        if needs_formula_guard { std::borrow::Cow::Owned(format!("'{val}")) } else { std::borrow::Cow::Borrowed(val) };
+    if needs_formula_guard || neutralized.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(neutralized.len() + 2);
+        out.push('"');
+        for ch in neutralized.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        neutralized.into_owned()
+    }
+}
+
+fn check_non_symlink_destination(out_path: &Path) -> io::Result<()> {
+    let raw = out_path.as_os_str();
+    if raw.is_empty() || raw.to_string_lossy().contains('\0') {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "output path must be non-empty without NUL bytes"));
+    }
+    if out_path.file_name().is_none() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "output path must name a file"));
+    }
+    match fs::symlink_metadata(out_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("refusing to write to symlink destination '{}'", out_path.display()),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("output path '{}' is a directory", out_path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Write `out_path` atomically via a `create_new` temporary file inside the canonical parent
+/// directory with RAII cleanup on error and pre-/post-write symlink rejection.
+fn atomic_write_review_file<F>(out_path: &Path, write_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+{
+    check_non_symlink_destination(out_path)?;
+
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    let canon_parent = fs::canonicalize(parent)?;
+    let file_name =
+        out_path.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "output path must name a file"))?;
+    let final_path = canon_parent.join(file_name);
+    check_non_symlink_destination(&final_path)?;
+
+    let pid = std::process::id();
+    let seq = REVIEW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_parent.join(format!(".rmatch-review-{pid}-{seq}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&tmp_path)?;
+    let mut guard = ReviewTempFileGuard::new(tmp_path.clone());
+
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        write_fn(&mut writer)?;
+        let inner = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
+        inner.sync_all()?;
+    }
+
+    // Re-check destination immediately before atomic rename to block symlink placement races.
+    check_non_symlink_destination(&final_path)?;
+    #[cfg(windows)]
+    {
+        if final_path.exists() {
+            fs::remove_file(&final_path)?;
+        }
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    guard.disarm();
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewExportFormat {
+    Jsonl,
+    Csv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewRankStrategy {
+    Uncertainty,
+    Desc,
+    Asc,
+}
+
+fn format_waterfall_summary(expl: &rmatch_core::scoring::MatchExplanation) -> String {
+    let mut out = String::new();
+    for (i, step) in expl.steps.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        let _ = write!(
+            out,
+            "{}:{}({:+.2}{})",
+            step.comparison,
+            step.level_label,
+            step.bayes_factor_log2,
+            if step.tf_adjustment_log2.abs() > 1e-6 {
+                format!(",tf={:+.2}", step.tf_adjustment_log2)
+            } else {
+                String::new()
+            }
+        );
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "export-review subcommand handles argument validation, scoring, active-learning ranking, Waterfall explainability, and atomic JSONL/CSV export"
+)]
+fn cmd_export_review(args: &[String]) -> io::Result<()> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--input",
+        "--out",
+        "--model",
+        "--preset",
+        "--min-prob",
+        "--max-prob",
+        "--limit",
+        "--format",
+        "--strategy",
+        "--memory-budget-mb",
+    ];
+    if wants_help(args, VALUE_FLAGS) {
+        println!(
+            "USAGE: rmatch export-review --input <FILE_OR_GLOB> --out <REVIEW.jsonl|REVIEW.csv> [--model <MODEL.toml> | --preset <person_global|person_kz|company|product>] [--min-prob <FLOAT>] [--max-prob <FLOAT>] [--limit 1000] [--format jsonl|csv] [--strategy uncertainty|desc|asc] [--include-vetoed] [--memory-budget-mb 512]"
+        );
+        return Ok(());
+    }
+    let parsed = parse_args(args, VALUE_FLAGS, &["--include-vetoed"], 0)?;
+    let input_spec = parsed.req("--input")?;
+    let out_path = PathBuf::from(parsed.req("--out")?);
+    let model_path = parsed.opt("--model").map(PathBuf::from);
+    let preset = parsed.opt("--preset");
+    let limit = parsed.parse_usize("--limit", 1_000)?;
+    let mem_mb = parsed.parse_usize("--memory-budget-mb", 512)?;
+    let include_vetoed = parsed.has("--include-vetoed");
+
+    let format = match parsed.opt("--format") {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "jsonl" | "ndjson" => ReviewExportFormat::Jsonl,
+            "csv" => ReviewExportFormat::Csv,
+            other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("unsupported --format '{other}' (expected 'jsonl' or 'csv')"),
+                ));
+            }
+        },
+        None => match out_path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("csv") => ReviewExportFormat::Csv,
+            Some("jsonl" | "ndjson" | "json") => ReviewExportFormat::Jsonl,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "cannot infer review format from --out extension; use .jsonl/.csv or pass --format jsonl|csv",
+                ));
+            }
+        },
+    };
+
+    let strategy = match parsed.opt("--strategy").unwrap_or("uncertainty").trim().to_ascii_lowercase().as_str() {
+        "uncertainty" | "borderline" => ReviewRankStrategy::Uncertainty,
+        "desc" => ReviewRankStrategy::Desc,
+        "asc" => ReviewRankStrategy::Asc,
+        other => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("unsupported --strategy '{other}' (expected 'uncertainty', 'desc', or 'asc')"),
+            ));
+        }
+    };
+
+    // Fail fast on bad/symlink destination before doing heavy scoring work.
+    check_non_symlink_destination(&out_path)?;
+
+    let t0 = Instant::now();
+    let parsed_model = parse_optional_model_or_preset(model_path.as_deref(), preset)?;
+    let pre_id_col = parsed_model.as_ref().and_then(|m| m.id_column.as_deref());
+    let table = read_tables_from_spec(input_spec, "review", pre_id_col)?;
+    let mut model = parsed_model.unwrap_or_else(|| ModelSpec::auto_from_columns(table.column_names()));
+    model.link_mode = LinkMode::Dedupe;
+    model.validate()?;
+    print_model_diagnostics(&model);
+
+    let min_prob = parsed.parse_f64("--min-prob", model.review_threshold)?;
+    let max_prob = parsed.parse_f64("--max-prob", model.match_threshold)?;
+    if !(0.0..=1.0).contains(&min_prob) || !(0.0..=1.0).contains(&max_prob) || min_prob > max_prob {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid probability band [{min_prob}, {max_prob}]: require 0.0 <= min_prob <= max_prob <= 1.0"),
+        ));
+    }
+
+    let norm_cols = NormalizedColumns::build(&table, &model);
+    let tf_table = rmatch_core::scoring::TfTable::build(&norm_cols, &model);
+    let mut bcfg = rmatch_core::blocking::BlockingConfig::default().with_memory_budget_mb(mem_mb);
+    bcfg.link_mode = model.link_mode;
+
+    let mut scoring_model = model.clone();
+    scoring_model.review_threshold = if include_vetoed { 0.0 } else { min_prob.min(model.review_threshold) };
+    scoring_model.match_threshold = scoring_model.match_threshold.max(scoring_model.review_threshold);
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "validated min_prob in [0.0, 1.0] fits in f32 threshold filter"
+    )]
+    let floor_f32 = if include_vetoed { 0.0f32 } else { min_prob as f32 };
+    let (blocking_stats, scored_pairs) = rmatch_core::blocking::score_candidate_pairs_parallel(
+        &table,
+        &scoring_model,
+        &norm_cols,
+        &tf_table,
+        &bcfg,
+        floor_f32,
+    )?;
+    for w in &blocking_stats.warnings {
+        eprintln!("warning(blocking): {w}");
+    }
+
+    let mut review_pairs: Vec<rmatch_core::scoring::ScoredPair> = scored_pairs
+        .into_iter()
+        .filter(|sp| {
+            if sp.vetoed {
+                return include_vetoed;
+            }
+            let p = f64::from(sp.probability);
+            if (max_prob - min_prob).abs() <= f64::EPSILON {
+                (p - min_prob).abs() <= 1e-6
+            } else if max_prob >= 1.0 {
+                p >= min_prob && p <= 1.0
+            } else {
+                p >= min_prob && p < max_prob
+            }
+        })
+        .collect();
+
+    let midpoint = f64::midpoint(min_prob, max_prob);
+    review_pairs.sort_by(|a, b| {
+        let pa = f64::from(a.probability);
+        let pb = f64::from(b.probability);
+        let primary = match strategy {
+            ReviewRankStrategy::Uncertainty => (pa - midpoint).abs().total_cmp(&(pb - midpoint).abs()),
+            ReviewRankStrategy::Desc => pb.total_cmp(&pa),
+            ReviewRankStrategy::Asc => pa.total_cmp(&pb),
+        };
+        primary
+            .then_with(|| table.record_key(a.left).cmp(table.record_key(b.left)))
+            .then_with(|| table.record_key(a.right).cmp(table.record_key(b.right)))
+    });
+    if limit > 0 && review_pairs.len() > limit {
+        review_pairs.truncate(limit);
+    }
+
+    let col_indices: Vec<Option<usize>> = model.comparisons.iter().map(|c| table.column_index(&c.column)).collect();
+    let n_comp = model.comparisons.len();
+    let tf_refs: Vec<Option<rmatch_core::scoring::TfColRef<'_>>> =
+        (0..n_comp).map(|c| tf_table.per_comparison.get(c).map(rmatch_core::scoring::TfColRef::Map)).collect();
+
+    let exported_count = review_pairs.len();
+    atomic_write_review_file(&out_path, |w| {
+        if format == ReviewExportFormat::Csv {
+            writeln!(
+                w,
+                "left_id,right_id,is_match,decision,match_probability,match_weight,prior_log2_odds,waterfall_summary,waterfall_json"
+            )?;
+        }
+        let mut ln = Vec::with_capacity(n_comp);
+        let mut rn = Vec::with_capacity(n_comp);
+        let mut lr = Vec::with_capacity(n_comp);
+        let mut rr = Vec::with_capacity(n_comp);
+        let mut ls = Vec::with_capacity(n_comp);
+        let mut rs = Vec::with_capacity(n_comp);
+
+        for sp in &review_pairs {
+            ln.clear();
+            rn.clear();
+            lr.clear();
+            rr.clear();
+            ls.clear();
+            rs.clear();
+            for (c_idx, &ci_opt) in col_indices.iter().enumerate() {
+                ln.push(norm_cols.get(c_idx, sp.left));
+                rn.push(norm_cols.get(c_idx, sp.right));
+                ls.push(norm_cols.get_swap(c_idx, sp.left));
+                rs.push(norm_cols.get_swap(c_idx, sp.right));
+                if let Some(ci) = ci_opt {
+                    lr.push(table.get(sp.left, ci));
+                    rr.push(table.get(sp.right, ci));
+                } else {
+                    lr.push(norm_cols.get(c_idx, sp.left));
+                    rr.push(norm_cols.get(c_idx, sp.right));
+                }
+            }
+            let left_key = table.record_key(sp.left);
+            let right_key = table.record_key(sp.right);
+            let expl = rmatch_core::scoring::explain_pair_slices_ext(
+                &model, &tf_refs, left_key, right_key, &ln, &rn, &lr, &rr, &ls, &rs,
+            );
+            let decision_str = match expl.decision {
+                rmatch_core::scoring::MatchDecision::Match => "match",
+                rmatch_core::scoring::MatchDecision::PossibleMatch => "possible_match",
+                rmatch_core::scoring::MatchDecision::NonMatch => "non_match",
+                rmatch_core::scoring::MatchDecision::Vetoed => "vetoed",
+            };
+            match format {
+                ReviewExportFormat::Jsonl => {
+                    let obj = serde_json::json!({
+                        "left_id": left_key,
+                        "right_id": right_key,
+                        "is_match": serde_json::Value::Null,
+                        "decision": decision_str,
+                        "match_probability": expl.match_probability,
+                        "match_weight": expl.match_weight,
+                        "prior_log2_odds": expl.prior_log2_odds,
+                        "left_record": table.row_map(sp.left),
+                        "right_record": table.row_map(sp.right),
+                        "waterfall": expl,
+                    });
+                    let line = serde_json::to_string(&obj).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+                    writeln!(w, "{line}")?;
+                }
+                ReviewExportFormat::Csv => {
+                    let wf_summary = format_waterfall_summary(&expl);
+                    let wf_json =
+                        serde_json::to_string(&expl.steps).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+                    writeln!(
+                        w,
+                        "{},{},,{},{:.6},{:.4},{:.4},{},{}",
+                        csv_formula_safe_cell(left_key),
+                        csv_formula_safe_cell(right_key),
+                        decision_str,
+                        expl.match_probability,
+                        expl.match_weight,
+                        expl.prior_log2_odds,
+                        csv_formula_safe_cell(&wf_summary),
+                        csv_formula_safe_cell(&wf_json),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    println!(
+        "exported {exported_count} review pair(s) in [{min_prob:.2}, {max_prob:.2}) ({format:?}, strategy={strategy:?}) -> {} in {:.1} ms",
+        out_path.display(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
 fn build_bench_miss_query(q: usize) -> HashMap<String, String> {
     let mut m = HashMap::with_capacity(5);
     m.insert("name".into(), format!("Unmatched QueryEntity{q} Zyxwvut"));
@@ -2058,4 +2476,49 @@ fn run_external_bench(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_formula_safe_cell_neutralizes_dde_and_preserves_regular_text() {
+        assert_eq!(csv_formula_safe_cell("plain_id"), "plain_id");
+        assert_eq!(csv_formula_safe_cell("Нұрлан Ахметов"), "Нұрлан Ахметов");
+        assert_eq!(csv_formula_safe_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_formula_safe_cell("=CMD|' /C calc'!A0"), "\"'=CMD|' /C calc'!A0\"");
+        assert_eq!(csv_formula_safe_cell("+1+1"), "\"'+1+1\"");
+        assert_eq!(csv_formula_safe_cell("-2+3"), "\"'-2+3\"");
+        assert_eq!(csv_formula_safe_cell("@SUM(1+1)"), "\"'@SUM(1+1)\"");
+        assert_eq!(csv_formula_safe_cell("\t=1+1"), "\"'\t=1+1\"");
+        assert_eq!(csv_formula_safe_cell("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(csv_formula_safe_cell("  =HYPERLINK(\"http://evil\")"), "\"'  =HYPERLINK(\"\"http://evil\"\")\"");
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_on_error_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!("rmatch_review_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("review.jsonl");
+
+        // Error inside closure leaves no target file and no stray `.tmp` files
+        let err = atomic_write_review_file(&target, |w| {
+            writeln!(w, "partial")?;
+            Err(io::Error::other("simulated failure"))
+        });
+        assert!(err.is_err());
+        assert!(!target.exists());
+        let entries: Vec<_> = fs::read_dir(&dir).expect("readdir").collect();
+        assert!(entries.is_empty(), "temp file leaked after failed atomic write");
+
+        // Successful write creates target cleanly and overwrites atomically
+        atomic_write_review_file(&target, |w| writeln!(w, "{{\"ok\":1}}")).expect("write 1");
+        assert_eq!(fs::read_to_string(&target).expect("read 1").trim(), "{\"ok\":1}");
+        atomic_write_review_file(&target, |w| writeln!(w, "{{\"ok\":2}}")).expect("write 2");
+        assert_eq!(fs::read_to_string(&target).expect("read 2").trim(), "{\"ok\":2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -11,7 +11,7 @@ members = [
 exclude = ["crates/rmatch-py", "fuzz"]
 
 [workspace.package]
-version = "0.2.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -20,8 +20,8 @@ keywords = ["entity-resolution", "record-linkage", "fellegi-sunter", "deduplicat
 categories = ["algorithms", "data-structures", "database-implementations"]
 
 [workspace.dependencies]
-rmatch-core = { version = "0.2.2", path = "crates/rmatch-core", default-features = false }
-rmatch-io = { version = "0.2.2", path = "crates/rmatch-io" }
+rmatch-core = { version = "1.0.0", path = "crates/rmatch-core", default-features = false }
+rmatch-io = { version = "1.0.0", path = "crates/rmatch-io" }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json = "1.0.157"
 toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde", "std"] }
@@ -56,3 +56,7 @@ await_holding_lock = "warn"
 large_futures = "warn"
 allow_attributes = "deny"
 allow_attributes_without_reason = "warn"
+
+# Local override until `unbatch-auth` v0.3.0 is tagged and pushed to GitHub.
+[patch."https://github.com/unbatch/unbatch-auth"]
+unbatch-auth = { path = "../unbatch-auth/crates/unbatch-auth" }

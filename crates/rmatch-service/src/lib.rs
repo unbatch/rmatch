@@ -1,17 +1,22 @@
 //! `rmatch-service`: Production HTTP/1.1 read-only real-time matching service (`rmatchd`),
-//! embedded Waterfall/Cluster Explorer UI, Prometheus metrics, `OpenAPI` 3.1, atomic hot-reload,
+//! multi-index routing (`/v1/indexes/{name}/...`), R2/S3 manifest `/admin/sync`, embedded
+//! Waterfall/Cluster Explorer UI, Prometheus metrics, `OpenAPI` 3.1, atomic hot-reload,
 //! constant-time Bearer token auth, and native MCP endpoint (`POST /mcp`).
+
+#![forbid(unsafe_code)]
 
 pub mod enterprise_auth;
 pub mod mcp;
+pub mod sync;
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
@@ -25,6 +30,23 @@ use rmatch_core::storage::ClusterId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+
+/// Validate a named index identifier used in `/v1/indexes/{name}/...` routes and persisted
+/// snapshot filenames (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+///
+/// Rejects path traversal (`..`), slashes, percent encodings, uppercase letters, leading dashes or
+/// underscores, and overly long identifiers.
+#[must_use]
+pub fn is_valid_index_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
 
 /// Embedded single-file Waterfall & Cluster Explorer Web UI (zero CDN dependencies).
 pub const EXPLORER_HTML: &str = include_str!("explorer.html");
@@ -70,14 +92,75 @@ const fn redacted_opt<T>(v: Option<&T>) -> Option<&'static str> {
     if v.is_some() { Some("[redacted]") } else { None }
 }
 
+/// Per-index TOML configuration entry (`[indexes.<name>]` in `rmatchd.toml`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexConfig {
+    pub index: PathBuf,
+    #[serde(default)]
+    pub snapshot_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub verify_mode: Option<VerifyMode>,
+    #[serde(default)]
+    pub warm_mode: Option<WarmMode>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub sync_interval_secs: Option<u64>,
+}
+
+impl fmt::Debug for IndexConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexConfig")
+            .field("index", &self.index)
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field("verify_mode", &self.verify_mode)
+            .field("warm_mode", &self.warm_mode)
+            .field("manifest_url", &self.manifest_url.as_deref().map(sync::redact_url))
+            .field("sync_interval_secs", &self.sync_interval_secs)
+            .finish()
+    }
+}
+
 /// Declarative TOML service configuration (`rmatchd.toml`).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative server config exposes independent security and sync policy flags"
+)]
 pub struct ServiceConfig {
     pub index: Option<PathBuf>,
-    /// Allowed root directory for `POST /admin/reload` target files (defaults to `index.parent()` when omitted).
+    /// Allowed root directory for `POST /admin/reload` and `/admin/sync` target files (defaults to `index.parent()` when omitted).
     #[serde(default)]
     pub snapshot_dir: Option<PathBuf>,
+    /// Name of the default index served on single-index `/v1/*` and `/admin/*` routes (default `"default"`).
+    #[serde(default = "default_index_name")]
+    pub default_index: String,
+    /// Optional named multi-index registry (`[indexes.<name>]`).
+    #[serde(default)]
+    pub indexes: BTreeMap<String, IndexConfig>,
+    /// Optional `manifest.json` URL for R2/S3 `/admin/sync` on the default index.
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    /// Optional background sync polling interval in seconds for the default index.
+    #[serde(default)]
+    pub sync_interval_secs: Option<u64>,
+    /// Allow `file://` URLs during `/admin/sync` (disabled by default for security).
+    #[serde(default)]
+    pub allow_file_sync: bool,
+    /// Allow private/loopback/link-local IP targets during HTTP(S) `/admin/sync` (disabled by default for SSRF defense).
+    #[serde(default)]
+    pub allow_private_sync_urls: bool,
+    /// Allow plaintext `http://` URLs during `/admin/sync` instead of requiring `https://` (disabled by default).
+    #[serde(default)]
+    pub allow_insecure_http_sync: bool,
+    /// Maximum compressed or uncompressed `RMATCH01` artifact size accepted by `/admin/sync` (default: 32 GiB).
+    #[serde(default = "default_max_sync_download_bytes")]
+    pub max_sync_download_bytes: u64,
+    /// Optional PEM CA certificate bundle path for outbound HTTPS `/admin/sync` (falls back to `SSL_CERT_FILE`).
+    #[serde(default)]
+    pub sync_ca_cert_file: Option<PathBuf>,
     #[serde(default = "default_bind_addr")]
     pub bind: String,
     #[serde(default)]
@@ -113,6 +196,15 @@ impl fmt::Debug for ServiceConfig {
         f.debug_struct("ServiceConfig")
             .field("index", &self.index)
             .field("snapshot_dir", &self.snapshot_dir)
+            .field("default_index", &self.default_index)
+            .field("indexes", &self.indexes)
+            .field("manifest_url", &self.manifest_url.as_deref().map(sync::redact_url))
+            .field("sync_interval_secs", &self.sync_interval_secs)
+            .field("allow_file_sync", &self.allow_file_sync)
+            .field("allow_private_sync_urls", &self.allow_private_sync_urls)
+            .field("allow_insecure_http_sync", &self.allow_insecure_http_sync)
+            .field("max_sync_download_bytes", &self.max_sync_download_bytes)
+            .field("sync_ca_cert_file", &self.sync_ca_cert_file)
             .field("bind", &self.bind)
             .field("verify_mode", &self.verify_mode)
             .field("warm_mode", &self.warm_mode)
@@ -128,6 +220,14 @@ impl fmt::Debug for ServiceConfig {
     }
 }
 
+fn default_index_name() -> String {
+    "default".to_string()
+}
+
+const fn default_max_sync_download_bytes() -> u64 {
+    sync::DEFAULT_MAX_SYNC_DOWNLOAD_BYTES
+}
+
 fn default_bind_addr() -> String {
     "127.0.0.1:8090".to_string()
 }
@@ -141,6 +241,15 @@ impl Default for ServiceConfig {
         Self {
             index: None,
             snapshot_dir: None,
+            default_index: default_index_name(),
+            indexes: BTreeMap::new(),
+            manifest_url: None,
+            sync_interval_secs: None,
+            allow_file_sync: false,
+            allow_private_sync_urls: false,
+            allow_insecure_http_sync: false,
+            max_sync_download_bytes: default_max_sync_download_bytes(),
+            sync_ca_cert_file: None,
             bind: default_bind_addr(),
             verify_mode: VerifyMode::Structural,
             warm_mode: WarmMode::Hybrid,
@@ -163,18 +272,59 @@ impl ServiceConfig {
     ///
     /// Returns [`io::ErrorKind::InvalidData`] if `raw` is not valid TOML or contains unknown fields.
     pub fn from_toml_str(raw: &str) -> io::Result<Self> {
-        toml::from_str(raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid rmatchd.toml: {e}")))
+        let cfg: Self = toml::from_str(raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid rmatchd.toml: {e}")))?;
+        if !is_valid_index_name(&cfg.default_index) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid default_index '{}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$", cfg.default_index),
+            ));
+        }
+        for name in cfg.indexes.keys() {
+            if !is_valid_index_name(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid index name '{name}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"),
+                ));
+            }
+        }
+        if cfg.max_sync_download_bytes == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "max_sync_download_bytes must be > 0"));
+        }
+        Ok(cfg)
     }
 
-    /// Parse a `rmatchd.toml` configuration file.
+    /// Parse a `rmatchd.toml` configuration file (bounded to 4 MiB on a regular file).
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if `path` cannot be read, or [`io::ErrorKind::InvalidData`] if the file
-    /// is not valid `rmatchd.toml`.
+    /// Returns an I/O error if `path` cannot be read, is not a regular file, or exceeds 4 MiB, or
+    /// [`io::ErrorKind::InvalidData`] if the file is not valid `rmatchd.toml`.
     pub fn from_toml_path(path: &Path) -> io::Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
+        use std::io::Read as _;
+        const MAX_CONFIG_BYTES: u64 = 4 << 20;
+        let fin = std::fs::File::open(path)?;
+        let meta = fin.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("config path '{}' is not a regular file", path.display()),
+            ));
+        }
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("config file '{}' exceeds 4 MiB limit", path.display()),
+            ));
+        }
+        let mut raw = String::new();
+        fin.take(MAX_CONFIG_BYTES.saturating_add(1)).read_to_string(&mut raw)?;
+        if (raw.len() as u64) > MAX_CONFIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("config file '{}' exceeds 4 MiB limit", path.display()),
+            ));
+        }
         Self::from_toml_str(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {}: {e}", path.display())))
     }
@@ -206,11 +356,58 @@ pub fn check_bind_auth_policy(addr: SocketAddr, has_api_key: bool, allow_unauthe
     Ok(())
 }
 
+/// Additional named index slot supplied programmatically in [`ServiceOptions::extra_indexes`].
+#[derive(Clone)]
+pub struct ExtraIndexOptions {
+    pub index: Arc<RmatchIndex>,
+    pub index_path: Option<PathBuf>,
+    pub snapshot_dir: Option<PathBuf>,
+    pub verify_mode: VerifyMode,
+    pub warm_mode: WarmMode,
+    pub manifest_url: Option<String>,
+    pub sync_interval: Option<Duration>,
+}
+
+impl fmt::Debug for ExtraIndexOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtraIndexOptions")
+            .field("index_path", &self.index_path)
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field("verify_mode", &self.verify_mode)
+            .field("warm_mode", &self.warm_mode)
+            .field("manifest_url", &self.manifest_url.as_deref().map(sync::redact_url))
+            .field("sync_interval", &self.sync_interval)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Runtime options passed to [`build_router_with_options`] and [`try_build_router_with_options`].
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "runtime server options expose independent security and sync policy switches"
+)]
 pub struct ServiceOptions {
     pub index_path: Option<PathBuf>,
     pub snapshot_dir: Option<PathBuf>,
+    /// Name of the default index mounted at `/v1/*` and `/v1/indexes/{default_index}/*` (default `"default"`).
+    pub default_index: String,
+    /// Additional named indexes mounted under `/v1/indexes/{name}/*`.
+    pub extra_indexes: BTreeMap<String, ExtraIndexOptions>,
+    /// Optional `manifest.json` URL for R2/S3 `/admin/sync` on the default index.
+    pub manifest_url: Option<String>,
+    /// Optional background sync polling interval for the default index.
+    pub sync_interval: Option<Duration>,
+    /// Allow `file://` URLs during `/admin/sync` (default `false`).
+    pub allow_file_sync: bool,
+    /// Allow private/loopback/link-local IP targets during HTTP(S) `/admin/sync` (default `false`).
+    pub allow_private_sync_urls: bool,
+    /// Allow plaintext `http://` sync URLs instead of requiring `https://` (default `false`).
+    pub allow_insecure_http_sync: bool,
+    /// Maximum compressed or uncompressed artifact size accepted by `/admin/sync`.
+    pub max_sync_download_bytes: u64,
+    /// Optional PEM CA certificate bundle path for outbound HTTPS `/admin/sync`.
+    pub sync_ca_cert_file: Option<PathBuf>,
     pub verify_mode: VerifyMode,
     pub warm_mode: WarmMode,
     pub api_key: Option<String>,
@@ -228,6 +425,15 @@ impl fmt::Debug for ServiceOptions {
         let mut s = f.debug_struct("ServiceOptions");
         s.field("index_path", &self.index_path)
             .field("snapshot_dir", &self.snapshot_dir)
+            .field("default_index", &self.default_index)
+            .field("extra_indexes", &self.extra_indexes)
+            .field("manifest_url", &self.manifest_url.as_deref().map(sync::redact_url))
+            .field("sync_interval", &self.sync_interval)
+            .field("allow_file_sync", &self.allow_file_sync)
+            .field("allow_private_sync_urls", &self.allow_private_sync_urls)
+            .field("allow_insecure_http_sync", &self.allow_insecure_http_sync)
+            .field("max_sync_download_bytes", &self.max_sync_download_bytes)
+            .field("sync_ca_cert_file", &self.sync_ca_cert_file)
             .field("verify_mode", &self.verify_mode)
             .field("warm_mode", &self.warm_mode)
             .field("api_key", &redacted_opt(self.api_key.as_ref()))
@@ -247,6 +453,15 @@ impl Default for ServiceOptions {
         Self {
             index_path: None,
             snapshot_dir: None,
+            default_index: default_index_name(),
+            extra_indexes: BTreeMap::new(),
+            manifest_url: None,
+            sync_interval: None,
+            allow_file_sync: false,
+            allow_private_sync_urls: false,
+            allow_insecure_http_sync: false,
+            max_sync_download_bytes: default_max_sync_download_bytes(),
+            sync_ca_cert_file: None,
             verify_mode: VerifyMode::Structural,
             warm_mode: WarmMode::Hybrid,
             api_key: None,
@@ -300,18 +515,30 @@ impl ServiceMetrics {
         self.match_batch_latency_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn render_prometheus(&self, idx: &RmatchIndex) -> String {
+    fn render_prometheus(&self, indexes: &BTreeMap<String, Arc<IndexSlot>>) -> String {
+        let mut total_records = 0u64;
+        let mut total_clusters = 0u64;
+        let mut total_mapped_bytes = 0u64;
+        for slot in indexes.values() {
+            let idx = slot.active_index();
+            total_records = total_records.saturating_add(u64::from(idx.provenance.record_count));
+            total_clusters = total_clusters.saturating_add(u64::from(idx.provenance.cluster_count));
+            total_mapped_bytes = total_mapped_bytes.saturating_add(idx.provenance.mapped_bytes as u64);
+        }
         let mut s = String::with_capacity(2048);
-        let _ = writeln!(s, "# HELP rmatch_index_records Total records in the active RMATCH01 index.");
+        let _ = writeln!(s, "# HELP rmatch_index_records Total records across active RMATCH01 indexes.");
         let _ = writeln!(s, "# TYPE rmatch_index_records gauge");
-        let _ = writeln!(s, "rmatch_index_records {}", idx.record_count());
+        let _ = writeln!(s, "rmatch_index_records {total_records}");
         let _ =
-            writeln!(s, "# HELP rmatch_index_clusters Total resolved entity clusters in the active RMATCH01 index.");
+            writeln!(s, "# HELP rmatch_index_clusters Total resolved entity clusters across active RMATCH01 indexes.");
         let _ = writeln!(s, "# TYPE rmatch_index_clusters gauge");
-        let _ = writeln!(s, "rmatch_index_clusters {}", idx.cluster_count());
-        let _ = writeln!(s, "# HELP rmatch_index_mapped_bytes Size of mapped RMATCH01 file in bytes.");
+        let _ = writeln!(s, "rmatch_index_clusters {total_clusters}");
+        let _ = writeln!(s, "# HELP rmatch_index_mapped_bytes Total size of mapped RMATCH01 files in bytes.");
         let _ = writeln!(s, "# TYPE rmatch_index_mapped_bytes gauge");
-        let _ = writeln!(s, "rmatch_index_mapped_bytes {}", idx.provenance.mapped_bytes);
+        let _ = writeln!(s, "rmatch_index_mapped_bytes {total_mapped_bytes}");
+        let _ = writeln!(s, "# HELP rmatch_indexes_configured Number of named RMATCH01 indexes loaded.");
+        let _ = writeln!(s, "# TYPE rmatch_indexes_configured gauge");
+        let _ = writeln!(s, "rmatch_indexes_configured {}", indexes.len());
 
         let _ = writeln!(s, "# HELP rmatch_requests_total Total HTTP requests handled by rmatchd.");
         let _ = writeln!(s, "# TYPE rmatch_requests_total counter");
@@ -605,14 +832,179 @@ impl Drop for BatchWorkerPool {
     }
 }
 
-/// Shared service state wrapping an atomically hot-reloadable zero-copy `RMATCH01` index.
-#[derive(Clone)]
-pub struct ServiceState {
-    pub index: Arc<RwLock<Arc<RmatchIndex>>>,
-    pub index_path: Arc<RwLock<Option<PathBuf>>>,
+/// Per-index runtime slot owning its active `RMATCH01` mapping, reload/sync serialization lock,
+/// `snapshot_dir` containment root, and live [`sync::SyncStatus`].
+pub struct IndexSlot {
+    pub name: String,
+    index: RwLock<Arc<RmatchIndex>>,
+    index_path: RwLock<Option<PathBuf>>,
     pub snapshot_dir: Option<PathBuf>,
     pub verify_mode: VerifyMode,
     pub warm_mode: WarmMode,
+    pub manifest_url: Option<String>,
+    pub sync_interval: Option<Duration>,
+    reload_in_progress: AtomicBool,
+    sync_status: RwLock<sync::SyncStatus>,
+    synced_files: Mutex<Vec<PathBuf>>,
+}
+
+impl fmt::Debug for IndexSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexSlot")
+            .field("name", &self.name)
+            .field("index_path", &self.index_path)
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field("verify_mode", &self.verify_mode)
+            .field("warm_mode", &self.warm_mode)
+            .field("manifest_url", &self.manifest_url.as_deref().map(sync::redact_url))
+            .field("sync_interval", &self.sync_interval)
+            .field("reload_in_progress", &self.reload_in_progress)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IndexSlot {
+    fn new(name: String, opts: ExtraIndexOptions) -> Arc<Self> {
+        let resolved_snap_dir = opts
+            .snapshot_dir
+            .or_else(|| {
+                opts.index_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() })
+            })
+            .map(|d| std::fs::canonicalize(&d).unwrap_or(d));
+        if let Some(ref d) = resolved_snap_dir {
+            sync::sweep_stale_temps(d);
+        }
+        let initial_sync = sync::SyncStatus::initial(opts.manifest_url.clone(), opts.sync_interval);
+        Arc::new(Self {
+            name,
+            index: RwLock::new(opts.index),
+            index_path: RwLock::new(opts.index_path),
+            snapshot_dir: resolved_snap_dir,
+            verify_mode: opts.verify_mode,
+            warm_mode: opts.warm_mode,
+            manifest_url: opts.manifest_url,
+            sync_interval: opts.sync_interval,
+            reload_in_progress: AtomicBool::new(false),
+            sync_status: RwLock::new(initial_sync),
+            synced_files: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[must_use]
+    pub fn active_index(&self) -> Arc<RmatchIndex> {
+        Arc::clone(&self.index.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    #[must_use]
+    pub fn current_path(&self) -> Option<PathBuf> {
+        self.index_path.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn swap_index(&self, new_idx: Arc<RmatchIndex>, new_path: PathBuf) -> Arc<RmatchIndex> {
+        let old = {
+            let mut guard = self.index.write().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, new_idx)
+        };
+        {
+            let mut p_guard = self.index_path.write().unwrap_or_else(PoisonError::into_inner);
+            *p_guard = Some(new_path);
+        }
+        old
+    }
+
+    /// Clear cached sync digests after a manual `/admin/reload` so a subsequent `/admin/sync`
+    /// hashes the actual live index instead of falsely skipping against a stale pre-reload digest.
+    pub(crate) fn clear_sync_digests_on_manual_reload(&self) {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        st.current_sha256 = None;
+        st.current_artifact_sha256 = None;
+        st.state = "idle".to_string();
+    }
+
+    pub(crate) fn try_begin_reload(&self) -> bool {
+        self.reload_in_progress.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(crate) fn finish_reload(&self) {
+        self.reload_in_progress.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn sync_status(&self) -> sync::SyncStatus {
+        self.sync_status.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_initial_sha256_if_unset(&self, sha256: String) -> sync::SyncStatus {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        if st.current_sha256.is_none() {
+            st.current_sha256 = Some(sha256);
+        }
+        st.clone()
+    }
+
+    pub(crate) fn record_sync_up_to_date(&self, safe_url: &str, checked_at: i64) -> sync::SyncStatus {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        st.manifest_url = Some(sync::redact_url(safe_url));
+        st.state = "up_to_date".to_string();
+        st.last_checked_at = Some(checked_at);
+        st.last_error = None;
+        st.clone()
+    }
+
+    pub(crate) fn record_sync_error(&self, safe_url: &str, checked_at: i64, err: &str) {
+        let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+        st.manifest_url = Some(sync::redact_url(safe_url));
+        st.state = "error".to_string();
+        st.last_checked_at = Some(checked_at);
+        st.last_error = Some(err.to_string());
+    }
+
+    pub(crate) fn record_sync_success(
+        &self,
+        safe_url: &str,
+        checked_at: i64,
+        synced_at: i64,
+        uncompressed_sha: String,
+        artifact_sha: String,
+        live_path: PathBuf,
+    ) -> (sync::SyncStatus, Vec<PathBuf>) {
+        let status = {
+            let mut st = self.sync_status.write().unwrap_or_else(PoisonError::into_inner);
+            st.manifest_url = Some(sync::redact_url(safe_url));
+            st.state = "synced".to_string();
+            st.current_sha256 = Some(uncompressed_sha);
+            st.current_artifact_sha256 = Some(artifact_sha);
+            st.last_checked_at = Some(checked_at);
+            st.last_synced_at = Some(synced_at);
+            st.last_error = None;
+            st.sync_count = st.sync_count.saturating_add(1);
+            st.clone()
+        };
+        let superseded = {
+            let mut tracked = self.synced_files.lock().unwrap_or_else(PoisonError::into_inner);
+            let old: Vec<PathBuf> = tracked.iter().filter(|p| **p != live_path).cloned().collect();
+            if !tracked.contains(&live_path) {
+                tracked.push(live_path);
+            }
+            old
+        };
+        (status, superseded)
+    }
+
+    pub(crate) fn mark_superseded_removed(&self, removed: &[PathBuf]) {
+        let mut tracked = self.synced_files.lock().unwrap_or_else(PoisonError::into_inner);
+        tracked.retain(|p| !removed.contains(p));
+    }
+}
+
+/// Shared service state wrapping one or more atomically hot-reloadable zero-copy `RMATCH01` indexes.
+#[derive(Clone)]
+pub struct ServiceState {
+    pub default_index: String,
+    pub indexes: Arc<BTreeMap<String, Arc<IndexSlot>>>,
     pub api_key: Option<Arc<str>>,
     pub admin_api_key: Option<Arc<str>>,
     pub public_metrics: bool,
@@ -620,8 +1012,9 @@ pub struct ServiceState {
     pub max_batch_size: usize,
     pub semaphore: Arc<Semaphore>,
     batch_pool: Arc<BatchWorkerPool>,
-    reload_in_progress: Arc<AtomicBool>,
     pub metrics: Arc<ServiceMetrics>,
+    pub(crate) sync_client: Result<reqwest::Client, String>,
+    pub(crate) sync_policy: sync::SyncPolicy,
     #[cfg(feature = "enterprise-auth")]
     pub enterprise_auth: Option<Arc<enterprise_auth::RmatchAuthRuntime>>,
 }
@@ -629,17 +1022,15 @@ pub struct ServiceState {
 impl fmt::Debug for ServiceState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("ServiceState");
-        s.field("index_path", &self.index_path)
-            .field("snapshot_dir", &self.snapshot_dir)
-            .field("verify_mode", &self.verify_mode)
-            .field("warm_mode", &self.warm_mode)
+        s.field("default_index", &self.default_index)
+            .field("indexes", &self.indexes)
             .field("api_key", &redacted_opt(self.api_key.as_ref()))
             .field("admin_api_key", &redacted_opt(self.admin_api_key.as_ref()))
             .field("public_metrics", &self.public_metrics)
             .field("allowed_origins", &self.allowed_origins)
             .field("max_batch_size", &self.max_batch_size)
             .field("batch_pool", &self.batch_pool)
-            .field("reload_in_progress", &self.reload_in_progress)
+            .field("sync_policy", &self.sync_policy)
             .field("metrics", &self.metrics);
         #[cfg(feature = "enterprise-auth")]
         s.field("enterprise_auth", &self.enterprise_auth);
@@ -648,8 +1039,29 @@ impl fmt::Debug for ServiceState {
 }
 
 impl ServiceState {
-    fn active_index(&self) -> Arc<RmatchIndex> {
-        Arc::clone(&self.index.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+    fn default_slot(&self) -> Option<Arc<IndexSlot>> {
+        self.indexes.get(&self.default_index).or_else(|| self.indexes.values().next()).cloned()
+    }
+
+    fn resolve_slot(&self, name: Option<&str>) -> Result<Arc<IndexSlot>, Response> {
+        match name {
+            None => self.default_slot().ok_or_else(|| {
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "no default index loaded" }))).into_response()
+            }),
+            Some(raw) => {
+                if !is_valid_index_name(raw) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid index name: must match ^[a-z0-9][a-z0-9_-]{0,63}$" })),
+                    )
+                        .into_response());
+                }
+                self.indexes.get(raw).cloned().ok_or_else(|| {
+                    (StatusCode::NOT_FOUND, Json(json!({ "error": format!("index '{raw}' not found") })))
+                        .into_response()
+                })
+            }
+        }
     }
 }
 
@@ -751,57 +1163,124 @@ pub fn build_router(index: Arc<RmatchIndex>) -> Router {
 /// Build the Axum HTTP router with production options (auth, snapshot containment, concurrency, warm policy).
 ///
 /// Falls back to inline single-threaded batch execution if OS worker thread creation fails;
-/// prefer [`try_build_router_with_options`] when startup should fail fast on thread spawn errors.
+/// prefer [`try_build_router_with_options`] when startup should fail fast on invalid config,
+/// CA bundle, or thread spawn errors.
 pub fn build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) -> Router {
     let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let default_permits = cpus.saturating_mul(2).clamp(4, 64);
     let permits = opts.max_concurrency.unwrap_or(default_permits).clamp(1, 256);
     let batch_threads = cpus.min(8).min(permits).max(1);
     let batch_pool = BatchWorkerPool::new(batch_threads).unwrap_or_else(|_| BatchWorkerPool::inline());
-    build_router_inner(index, opts, permits, batch_pool)
+    let fallback_policy = sync::SyncPolicy {
+        allow_file_sync: opts.allow_file_sync,
+        allow_private_sync_urls: opts.allow_private_sync_urls,
+        allow_insecure_http_sync: opts.allow_insecure_http_sync,
+        max_sync_download_bytes: opts.max_sync_download_bytes,
+        ca_cert_file: opts.sync_ca_cert_file.clone(),
+    };
+    let sync_client = sync::build_http_client(&fallback_policy);
+    build_router_inner(index, opts, permits, batch_pool, sync_client).0
 }
 
-/// Fallible counterpart to [`build_router_with_options`] that propagates OS worker-pool spawn errors.
+/// Fallible counterpart to [`build_router_with_options`] that validates index names, custom CA
+/// bundles, and OS worker-pool creation.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if spawning the batch worker pool threads fails.
+/// Returns an I/O error if any index name is invalid, the sync CA certificate bundle cannot be
+/// loaded, or spawning the batch worker pool threads fails.
 pub fn try_build_router_with_options(index: Arc<RmatchIndex>, opts: ServiceOptions) -> io::Result<Router> {
+    try_build_service(index, opts).map(|(router, _state)| router)
+}
+
+/// Fallible builder returning both the Axum [`Router`] and [`ServiceState`] (allowing `rmatchd`
+/// to spawn background periodic `/admin/sync` watchers).
+///
+/// # Errors
+///
+/// Returns an I/O error if any index name fails [`is_valid_index_name`], the sync HTTP client /
+/// `SSL_CERT_FILE` CA bundle fails to initialize, or worker thread spawning fails.
+pub fn try_build_service(index: Arc<RmatchIndex>, opts: ServiceOptions) -> io::Result<(Router, ServiceState)> {
+    if !is_valid_index_name(&opts.default_index) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid default_index '{}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$", opts.default_index),
+        ));
+    }
+    for name in opts.extra_indexes.keys() {
+        if !is_valid_index_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid index name '{name}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"),
+            ));
+        }
+    }
+    let sync_policy = sync::SyncPolicy {
+        allow_file_sync: opts.allow_file_sync,
+        allow_private_sync_urls: opts.allow_private_sync_urls,
+        allow_insecure_http_sync: opts.allow_insecure_http_sync,
+        max_sync_download_bytes: opts.max_sync_download_bytes,
+        ca_cert_file: opts.sync_ca_cert_file.clone(),
+    };
+    let sync_client =
+        sync::build_http_client(&sync_policy).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
     let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let default_permits = cpus.saturating_mul(2).clamp(4, 64);
     let permits = opts.max_concurrency.unwrap_or(default_permits).clamp(1, 256);
     let batch_threads = cpus.min(8).min(permits).max(1);
     let batch_pool = BatchWorkerPool::new(batch_threads)?;
-    Ok(build_router_inner(index, opts, permits, batch_pool))
+    Ok(build_router_inner(index, opts, permits, batch_pool, Ok(sync_client)))
 }
 
+#[expect(clippy::too_many_lines, reason = "router assembly registers all single-index and multi-index routes")]
 fn build_router_inner(
     index: Arc<RmatchIndex>,
     opts: ServiceOptions,
     permits: usize,
     batch_pool: BatchWorkerPool,
-) -> Router {
+    sync_client: Result<reqwest::Client, String>,
+) -> (Router, ServiceState) {
     let api_key: Option<Arc<str>> = opts.api_key.filter(|k| !k.trim().is_empty()).map(Arc::from);
     let admin_api_key: Option<Arc<str>> = opts.admin_api_key.filter(|k| !k.trim().is_empty()).map(Arc::from);
-    let snapshot_dir = opts
-        .snapshot_dir
-        .or_else(|| {
-            opts.index_path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() })
-        })
-        .map(|d| std::fs::canonicalize(&d).unwrap_or(d));
     let allowed_origins =
         Arc::new(opts.allowed_origins.iter().filter_map(|raw| parse_origin(raw.trim())).collect::<Vec<_>>());
+    let default_name = if is_valid_index_name(&opts.default_index) { opts.default_index } else { default_index_name() };
+    let mut indexes = BTreeMap::new();
+    let default_slot = IndexSlot::new(
+        default_name.clone(),
+        ExtraIndexOptions {
+            index,
+            index_path: opts.index_path,
+            snapshot_dir: opts.snapshot_dir,
+            verify_mode: opts.verify_mode,
+            warm_mode: opts.warm_mode,
+            manifest_url: opts.manifest_url,
+            sync_interval: opts.sync_interval,
+        },
+    );
+    indexes.insert(default_name.clone(), default_slot);
+    for (name, extra) in opts.extra_indexes {
+        if !is_valid_index_name(&name) || indexes.contains_key(&name) {
+            continue;
+        }
+        let slot = IndexSlot::new(name.clone(), extra);
+        indexes.insert(name, slot);
+    }
+
+    let sync_policy = sync::SyncPolicy {
+        allow_file_sync: opts.allow_file_sync,
+        allow_private_sync_urls: opts.allow_private_sync_urls,
+        allow_insecure_http_sync: opts.allow_insecure_http_sync,
+        max_sync_download_bytes: opts.max_sync_download_bytes,
+        ca_cert_file: opts.sync_ca_cert_file,
+    };
+
     #[cfg(feature = "enterprise-auth")]
     let enterprise_auth = opts.enterprise_auth;
     let state = ServiceState {
-        index: Arc::new(RwLock::new(index)),
-        index_path: Arc::new(RwLock::new(opts.index_path)),
-        snapshot_dir,
-        verify_mode: opts.verify_mode,
-        warm_mode: opts.warm_mode,
+        default_index: default_name,
+        indexes: Arc::new(indexes),
         api_key,
         admin_api_key,
         public_metrics: opts.public_metrics,
@@ -809,8 +1288,9 @@ fn build_router_inner(
         max_batch_size: opts.max_batch_size.max(1),
         semaphore: Arc::new(Semaphore::new(permits)),
         batch_pool: Arc::new(batch_pool),
-        reload_in_progress: Arc::new(AtomicBool::new(false)),
         metrics: Arc::new(ServiceMetrics::default()),
+        sync_client,
+        sync_policy,
         #[cfg(feature = "enterprise-auth")]
         enterprise_auth: enterprise_auth.clone(),
     };
@@ -820,6 +1300,7 @@ fn build_router_inner(
         .route("/readyz", get(handle_readyz))
         .route("/metrics", get(handle_metrics))
         .route("/openapi.json", get(handle_openapi))
+        // Single-index default routes (100% backward-compatible)
         .route("/v1/stats", get(handle_stats))
         .route("/v1/match", post(handle_match).layer(DefaultBodyLimit::max(LIMIT_SINGLE_JSON_BYTES)))
         .route("/v1/match/batch", post(handle_match_batch).layer(DefaultBodyLimit::max(LIMIT_BATCH_JSON_BYTES)))
@@ -828,17 +1309,49 @@ fn build_router_inner(
         .route("/v1/cluster/{id}", get(handle_get_cluster))
         .route("/v1/clusters", get(handle_list_clusters))
         .route("/admin/reload", post(handle_admin_reload).layer(DefaultBodyLimit::max(LIMIT_RELOAD_BYTES)))
+        .route(
+            "/admin/sync",
+            get(handle_admin_sync_get).post(handle_admin_sync_post).layer(DefaultBodyLimit::max(LIMIT_RELOAD_BYTES)),
+        )
+        // Multi-index v1 namespace
+        .route("/v1/indexes", get(handle_list_indexes))
+        .route("/v1/indexes/{name}/stats", get(handle_stats_named))
+        .route(
+            "/v1/indexes/{name}/match",
+            post(handle_match_named).layer(DefaultBodyLimit::max(LIMIT_SINGLE_JSON_BYTES)),
+        )
+        .route(
+            "/v1/indexes/{name}/match/batch",
+            post(handle_match_batch_named).layer(DefaultBodyLimit::max(LIMIT_BATCH_JSON_BYTES)),
+        )
+        .route(
+            "/v1/indexes/{name}/explain",
+            post(handle_explain_named).layer(DefaultBodyLimit::max(LIMIT_SINGLE_JSON_BYTES)),
+        )
+        .route("/v1/indexes/{name}/entity/{id}", get(handle_get_entity_named))
+        .route("/v1/indexes/{name}/cluster/{id}", get(handle_get_cluster_named))
+        .route("/v1/indexes/{name}/clusters", get(handle_list_clusters_named))
+        .route(
+            "/v1/indexes/{name}/admin/reload",
+            post(handle_admin_reload_named).layer(DefaultBodyLimit::max(LIMIT_RELOAD_BYTES)),
+        )
+        .route(
+            "/v1/indexes/{name}/admin/sync",
+            get(handle_admin_sync_get_named)
+                .post(handle_admin_sync_post_named)
+                .layer(DefaultBodyLimit::max(LIMIT_RELOAD_BYTES)),
+        )
         .route("/mcp", post(handle_mcp).layer(DefaultBodyLimit::max(LIMIT_MCP_BYTES)))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_metrics_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), validate_origin_middleware))
-        .with_state(state);
+        .with_state(state.clone());
     #[cfg(feature = "enterprise-auth")]
     let app = if let Some(rt) = enterprise_auth { rt.mount_routes(app) } else { app };
-    app
+    (app, state)
 }
 
 /// Constant-time byte-slice comparison (fixed minimum iterations + `black_box` to avoid length-knee leaks).
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = std::hint::black_box(a.len() ^ b.len());
     let span = a.len().max(b.len()).max(64);
     for i in 0..span {
@@ -847,6 +1360,18 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= usize::from(std::hint::black_box(ba ^ bb));
     }
     std::hint::black_box(diff) == 0
+}
+
+fn is_admin_route(path: &str) -> bool {
+    if path == "/admin" || path.starts_with("/admin/") {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/indexes/")
+        && let Some((_, after_name)) = rest.split_once('/')
+    {
+        return after_name == "admin" || after_name.starts_with("admin/");
+    }
+    false
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -871,7 +1396,7 @@ async fn auth_and_metrics_middleware(
 ) -> Response {
     st.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     let path = req.uri().path().to_string();
-    let is_admin_path = path.starts_with("/admin/");
+    let is_admin_path = is_admin_route(&path);
     let is_public = matches!(path.as_str(), "/" | "/healthz" | "/readyz" | "/openapi.json")
         || (path == "/metrics" && st.public_metrics);
 
@@ -994,7 +1519,7 @@ fn is_allowed_origin(origin: &HeaderValue, headers: &HeaderMap, allowlist: &[Par
     false
 }
 
-async fn run_blocking<T, F>(st: &ServiceState, f: F) -> Result<T, Response>
+async fn run_blocking_on_slot<T, F>(st: &ServiceState, slot: &Arc<IndexSlot>, f: F) -> Result<T, Response>
 where
     T: Send + 'static,
     F: FnOnce(Arc<RmatchIndex>) -> T + Send + 'static,
@@ -1002,7 +1527,7 @@ where
     let Ok(permit) = Arc::clone(&st.semaphore).acquire_owned().await else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "server shutting down" }))).into_response());
     };
-    let idx = st.active_index();
+    let idx = slot.active_index();
     // Move `OwnedSemaphorePermit` INSIDE `spawn_blocking` so the concurrency slot stays held
     // until CPU work finishes even if the client disconnects and cancels the outer HTTP future.
     tokio::task::spawn_blocking(move || {
@@ -1042,8 +1567,7 @@ async fn handle_readyz() -> impl IntoResponse {
 }
 
 async fn handle_metrics(State(st): State<ServiceState>) -> impl IntoResponse {
-    let idx = st.active_index();
-    let body = st.metrics.render_prometheus(&idx);
+    let body = st.metrics.render_prometheus(&st.indexes);
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body)
 }
 
@@ -1051,19 +1575,74 @@ async fn handle_openapi() -> Json<Value> {
     Json(openapi_spec())
 }
 
-async fn handle_stats(State(st): State<ServiceState>) -> Json<Value> {
-    let idx = st.active_index();
+async fn handle_list_indexes(State(st): State<ServiceState>) -> impl IntoResponse {
+    let mut list = Vec::with_capacity(st.indexes.len());
+    for (name, slot) in st.indexes.iter() {
+        let idx = slot.active_index();
+        let sync = slot.sync_status();
+        list.push(json!({
+            "name": name,
+            "default": name == &st.default_index,
+            "dataset": idx.provenance.dataset,
+            "record_count": idx.record_count(),
+            "cluster_count": idx.cluster_count(),
+            "mapped_bytes": idx.provenance.mapped_bytes,
+            "model_name": idx.model.name,
+            "sync_state": sync.state,
+            "last_synced_at": sync.last_synced_at,
+            "sync_count": sync.sync_count,
+        }));
+    }
     Json(json!({
+        "default_index": st.default_index,
+        "count": list.len(),
+        "indexes": list,
+    }))
+}
+
+async fn handle_stats(State(st): State<ServiceState>) -> Response {
+    handle_stats_impl(&st, None)
+}
+
+async fn handle_stats_named(State(st): State<ServiceState>, AxumPath(name): AxumPath<String>) -> Response {
+    handle_stats_impl(&st, Some(&name))
+}
+
+fn handle_stats_impl(st: &ServiceState, index_name: Option<&str>) -> Response {
+    let slot = match st.resolve_slot(index_name) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let idx = slot.active_index();
+    Json(json!({
+        "index": slot.name,
         "provenance": idx.provenance,
         "model": idx.model,
         "columns": idx.column_names,
         "sources": idx.source_names,
         "metadata": idx.metadata,
     }))
+    .into_response()
 }
 
-async fn handle_match(State(st): State<ServiceState>, Json(req): Json<MatchRequest>) -> impl IntoResponse {
+async fn handle_match(State(st): State<ServiceState>, Json(req): Json<MatchRequest>) -> Response {
+    handle_match_impl(st, None, req).await
+}
+
+async fn handle_match_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<MatchRequest>,
+) -> Response {
+    handle_match_impl(st, Some(name), req).await
+}
+
+async fn handle_match_impl(st: ServiceState, index_name: Option<String>, req: MatchRequest) -> Response {
     st.metrics.match_requests_total.fetch_add(1, Ordering::Relaxed);
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     if !req.min_probability.is_finite() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "min_probability must be finite" }))).into_response();
     }
@@ -1077,8 +1656,10 @@ async fn handle_match(State(st): State<ServiceState>, Json(req): Json<MatchReque
     let min_prob = req.min_probability.clamp(0.0, 1.0);
     let group_by_cluster = req.group_by_cluster;
     let t0 = Instant::now();
-    let resp = match run_blocking(&st, move |idx| idx.match_record_grouped(&record, top_k, min_prob, group_by_cluster))
-        .await
+    let resp = match run_blocking_on_slot(&st, &slot, move |idx| {
+        idx.match_record_grouped(&record, top_k, min_prob, group_by_cluster)
+    })
+    .await
     {
         Ok(r) => r,
         Err(err_resp) => return err_resp,
@@ -1093,8 +1674,24 @@ async fn handle_match(State(st): State<ServiceState>, Json(req): Json<MatchReque
         .into_response()
 }
 
-async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<MatchBatchRequest>) -> impl IntoResponse {
+async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<MatchBatchRequest>) -> Response {
+    handle_match_batch_impl(st, None, req).await
+}
+
+async fn handle_match_batch_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<MatchBatchRequest>,
+) -> Response {
+    handle_match_batch_impl(st, Some(name), req).await
+}
+
+async fn handle_match_batch_impl(st: ServiceState, index_name: Option<String>, req: MatchBatchRequest) -> Response {
     st.metrics.match_batch_requests_total.fetch_add(1, Ordering::Relaxed);
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     if !req.min_probability.is_finite() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "min_probability must be finite" }))).into_response();
     }
@@ -1126,16 +1723,17 @@ async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<Matc
     let t0 = Instant::now();
 
     let pool = Arc::clone(&st.batch_pool);
-    let results =
-        match run_blocking(&st, move |idx| pool.execute_batch(&idx, parsed_records, top_k, min_prob, group_by_cluster))
-            .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(msg)) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response();
-            }
-            Err(err_resp) => return err_resp,
-        };
+    let results = match run_blocking_on_slot(&st, &slot, move |idx| {
+        pool.execute_batch(&idx, parsed_records, top_k, min_prob, group_by_cluster)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(msg)) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response();
+        }
+        Err(err_resp) => return err_resp,
+    };
 
     let elapsed = t0.elapsed();
     st.metrics.observe_batch_latency(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
@@ -1143,10 +1741,26 @@ async fn handle_match_batch(State(st): State<ServiceState>, Json(req): Json<Matc
     (StatusCode::OK, Json(MatchBatchApiResponse { latency_ms, count, results })).into_response()
 }
 
-async fn handle_explain(State(st): State<ServiceState>, Json(req): Json<ExplainRequest>) -> impl IntoResponse {
+async fn handle_explain(State(st): State<ServiceState>, Json(req): Json<ExplainRequest>) -> Response {
+    handle_explain_impl(st, None, req).await
+}
+
+async fn handle_explain_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<ExplainRequest>,
+) -> Response {
+    handle_explain_impl(st, Some(name), req).await
+}
+
+async fn handle_explain_impl(st: ServiceState, index_name: Option<String>, req: ExplainRequest) -> Response {
     st.metrics.explain_requests_total.fetch_add(1, Ordering::Relaxed);
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     if let (Some(l), Some(r)) = (req.left_id, req.right_id) {
-        let res = match run_blocking(&st, move |idx| {
+        let res = match run_blocking_on_slot(&st, &slot, move |idx| {
             let Some(lid) = idx.resolve_key(&l) else {
                 return Err((StatusCode::NOT_FOUND, format!("left_id '{l}' not found")));
             };
@@ -1170,7 +1784,7 @@ async fn handle_explain(State(st): State<ServiceState>, Json(req): Json<ExplainR
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "record_a and record_b must be JSON objects" })))
                 .into_response();
         };
-        let expl = match run_blocking(&st, move |idx| {
+        let expl = match run_blocking_on_slot(&st, &slot, move |idx| {
             let tf_refs = idx.tf_col_refs();
             explain_record_maps_tf(&idx.model, &tf_refs, "record_a", &ma, "record_b", &mb)
         })
@@ -1185,8 +1799,23 @@ async fn handle_explain(State(st): State<ServiceState>, Json(req): Json<ExplainR
         .into_response()
 }
 
-async fn handle_get_entity(State(st): State<ServiceState>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
-    let res = match run_blocking(&st, move |idx| {
+async fn handle_get_entity(State(st): State<ServiceState>, AxumPath(id): AxumPath<String>) -> Response {
+    handle_get_entity_impl(st, None, id).await
+}
+
+async fn handle_get_entity_named(
+    State(st): State<ServiceState>,
+    AxumPath((name, id)): AxumPath<(String, String)>,
+) -> Response {
+    handle_get_entity_impl(st, Some(name), id).await
+}
+
+async fn handle_get_entity_impl(st: ServiceState, index_name: Option<String>, id: String) -> Response {
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let res = match run_blocking_on_slot(&st, &slot, move |idx| {
         let rid = idx.resolve_key(&id).ok_or_else(|| format!("entity '{id}' not found"))?;
         idx.get_entity(rid).ok_or_else(|| "entity out of range".to_string())
     })
@@ -1201,8 +1830,23 @@ async fn handle_get_entity(State(st): State<ServiceState>, AxumPath(id): AxumPat
     }
 }
 
-async fn handle_get_cluster(State(st): State<ServiceState>, AxumPath(id): AxumPath<u32>) -> impl IntoResponse {
-    let view = match run_blocking(&st, move |idx| idx.get_cluster(ClusterId(id))).await {
+async fn handle_get_cluster(State(st): State<ServiceState>, AxumPath(id): AxumPath<u32>) -> Response {
+    handle_get_cluster_impl(st, None, id).await
+}
+
+async fn handle_get_cluster_named(
+    State(st): State<ServiceState>,
+    AxumPath((name, id)): AxumPath<(String, u32)>,
+) -> Response {
+    handle_get_cluster_impl(st, Some(name), id).await
+}
+
+async fn handle_get_cluster_impl(st: ServiceState, index_name: Option<String>, id: u32) -> Response {
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let view = match run_blocking_on_slot(&st, &slot, move |idx| idx.get_cluster(ClusterId(id))).await {
         Ok(v) => v,
         Err(err_resp) => return err_resp,
     };
@@ -1212,23 +1856,39 @@ async fn handle_get_cluster(State(st): State<ServiceState>, AxumPath(id): AxumPa
     }
 }
 
-async fn handle_list_clusters(State(st): State<ServiceState>, Query(q): Query<ClustersQuery>) -> impl IntoResponse {
+async fn handle_list_clusters(State(st): State<ServiceState>, Query(q): Query<ClustersQuery>) -> Response {
+    handle_list_clusters_impl(st, None, q).await
+}
+
+async fn handle_list_clusters_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<ClustersQuery>,
+) -> Response {
+    handle_list_clusters_impl(st, Some(name), q).await
+}
+
+async fn handle_list_clusters_impl(st: ServiceState, index_name: Option<String>, q: ClustersQuery) -> Response {
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let limit = q.limit.clamp(1, 200);
     let min_size = q.min_size.max(1);
-    let clusters = match run_blocking(&st, move |idx| idx.top_clusters(limit, min_size)).await {
+    let clusters = match run_blocking_on_slot(&st, &slot, move |idx| idx.top_clusters(limit, min_size)).await {
         Ok(c) => c,
         Err(err_resp) => return err_resp,
     };
     (StatusCode::OK, Json(json!({ "count": clusters.len(), "clusters": clusters }))).into_response()
 }
 
-struct ReloadGuard {
-    flag: Arc<AtomicBool>,
+struct SlotReloadGuard {
+    slot: Arc<IndexSlot>,
 }
 
-impl Drop for ReloadGuard {
+impl Drop for SlotReloadGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        self.slot.finish_reload();
     }
 }
 
@@ -1313,20 +1973,58 @@ fn validate_reload_path(
     Ok(raw_target)
 }
 
+#[cfg(feature = "enterprise-auth")]
+fn enforce_handler_admin_defense(extensions: &axum::http::Extensions) -> Result<(), Response> {
+    if let Some(id) = extensions.get::<enterprise_auth::ResolvedRmatchIdentity>()
+        && !id.is_admin
+    {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "admin privileges required" }))).into_response());
+    }
+    Ok(())
+}
+
 async fn handle_admin_reload(
     State(st): State<ServiceState>,
+    extensions: axum::http::Extensions,
+    body: String,
+) -> Response {
+    handle_admin_reload_impl(st, None, extensions, body).await
+}
+
+async fn handle_admin_reload_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    extensions: axum::http::Extensions,
+    body: String,
+) -> Response {
+    handle_admin_reload_impl(st, Some(name), extensions, body).await
+}
+
+async fn handle_admin_reload_impl(
+    st: ServiceState,
+    index_name: Option<String>,
     #[cfg_attr(
         not(feature = "enterprise-auth"),
         expect(unused_variables, reason = "extensions used only when enterprise-auth audit is enabled")
     )]
     extensions: axum::http::Extensions,
     body: String,
-) -> impl IntoResponse {
-    if st.reload_in_progress.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+) -> Response {
+    #[cfg(feature = "enterprise-auth")]
+    if let Err(resp) = enforce_handler_admin_defense(&extensions) {
+        return resp;
+    }
+
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
+    if !slot.try_begin_reload() {
         return (StatusCode::CONFLICT, Json(json!({ "error": "another reload is already in progress" })))
             .into_response();
     }
-    let reload_guard = ReloadGuard { flag: Arc::clone(&st.reload_in_progress) };
+    let reload_guard = SlotReloadGuard { slot: Arc::clone(&slot) };
 
     let req: ReloadRequest = if body.trim().is_empty() {
         ReloadRequest::default()
@@ -1341,6 +2039,7 @@ async fn handle_admin_reload(
     };
 
     let st_c = st.clone();
+    let slot_c = Arc::clone(&slot);
     let req_path = req.path;
     let t0 = Instant::now();
     // Move `reload_guard`, `validate_reload_path` (sync FS canonicalize), index open/warm, and the atomic
@@ -1349,20 +2048,15 @@ async fn handle_admin_reload(
     let outcome =
         tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<RmatchIndex>, u64), (StatusCode, String)> {
             let _reload_guard = reload_guard;
-            let current_path = st_c.index_path.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            let target_path = validate_reload_path(req_path.as_deref(), current_path, st_c.snapshot_dir.as_deref())?;
-            let idx = RmatchIndex::open(&target_path, st_c.verify_mode)
+            let current_path = slot_c.current_path();
+            let target_path = validate_reload_path(req_path.as_deref(), current_path, slot_c.snapshot_dir.as_deref())?;
+            let idx = RmatchIndex::open(&target_path, slot_c.verify_mode)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to open {}: {e}", target_path.display())))?;
-            st_c.warm_mode.apply(&idx);
+            slot_c.warm_mode.apply(&idx);
             let new_idx = Arc::new(idx);
-            {
-                let mut guard = st_c.index.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-                *guard = Arc::clone(&new_idx);
-            }
-            {
-                let mut p_guard = st_c.index_path.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-                *p_guard = Some(target_path.clone());
-            }
+            let old = slot_c.swap_index(Arc::clone(&new_idx), target_path.clone());
+            slot_c.clear_sync_digests_on_manual_reload();
+            drop(old);
             let reloads = st_c.metrics.reloads_total.fetch_add(1, Ordering::Relaxed) + 1;
             Ok((target_path, new_idx, reloads))
         })
@@ -1395,7 +2089,8 @@ async fn handle_admin_reload(
 
     #[cfg(feature = "enterprise-auth")]
     if let (Some(rt), Some(id)) = (&st.enterprise_auth, &auth_identity) {
-        let detail = format!("reloaded {} (records={})", target_path.display(), new_idx.record_count());
+        let detail =
+            format!("reloaded index={} path={} (records={})", slot.name, target_path.display(), new_idx.record_count());
         rt.audit_admin_reload(id, true, &detail, peer_ip).await;
     }
 
@@ -1403,6 +2098,7 @@ async fn handle_admin_reload(
         StatusCode::OK,
         Json(json!({
             "status": "reloaded",
+            "index": slot.name,
             "path": target_path.display().to_string(),
             "dataset": new_idx.provenance.dataset,
             "records": new_idx.record_count(),
@@ -1412,6 +2108,116 @@ async fn handle_admin_reload(
         })),
     )
         .into_response()
+}
+
+async fn handle_admin_sync_get(State(st): State<ServiceState>, extensions: axum::http::Extensions) -> Response {
+    handle_admin_sync_get_impl(&st, None, &extensions)
+}
+
+async fn handle_admin_sync_get_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    extensions: axum::http::Extensions,
+) -> Response {
+    handle_admin_sync_get_impl(&st, Some(&name), &extensions)
+}
+
+fn handle_admin_sync_get_impl(
+    st: &ServiceState,
+    index_name: Option<&str>,
+    #[cfg_attr(
+        not(feature = "enterprise-auth"),
+        expect(unused_variables, reason = "extensions used only when enterprise-auth defense check is enabled")
+    )]
+    extensions: &axum::http::Extensions,
+) -> Response {
+    #[cfg(feature = "enterprise-auth")]
+    if let Err(resp) = enforce_handler_admin_defense(extensions) {
+        return resp;
+    }
+    let slot = match st.resolve_slot(index_name) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    (StatusCode::OK, Json(slot.sync_status())).into_response()
+}
+
+async fn handle_admin_sync_post(
+    State(st): State<ServiceState>,
+    extensions: axum::http::Extensions,
+    body: String,
+) -> Response {
+    handle_admin_sync_post_impl(st, None, extensions, body).await
+}
+
+async fn handle_admin_sync_post_named(
+    State(st): State<ServiceState>,
+    AxumPath(name): AxumPath<String>,
+    extensions: axum::http::Extensions,
+    body: String,
+) -> Response {
+    handle_admin_sync_post_impl(st, Some(name), extensions, body).await
+}
+
+async fn handle_admin_sync_post_impl(
+    st: ServiceState,
+    index_name: Option<String>,
+    #[cfg_attr(
+        not(feature = "enterprise-auth"),
+        expect(unused_variables, reason = "extensions used only when enterprise-auth audit is enabled")
+    )]
+    extensions: axum::http::Extensions,
+    body: String,
+) -> Response {
+    #[cfg(feature = "enterprise-auth")]
+    if let Err(resp) = enforce_handler_admin_defense(&extensions) {
+        return resp;
+    }
+    let slot = match st.resolve_slot(index_name.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let req: sync::SyncRequest = if body.trim().is_empty() {
+        sync::SyncRequest::default()
+    } else {
+        match serde_json::from_str(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("invalid sync payload: {e}") })))
+                    .into_response();
+            }
+        }
+    };
+
+    #[cfg(feature = "enterprise-auth")]
+    let peer_ip = extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip().to_string());
+    #[cfg(feature = "enterprise-auth")]
+    let auth_identity = extensions.get::<enterprise_auth::ResolvedRmatchIdentity>().cloned();
+
+    match sync::sync_index(&st, &slot, req.manifest_url.as_deref()).await {
+        Ok(out) => {
+            #[cfg(feature = "enterprise-auth")]
+            if let (Some(rt), Some(id)) = (&st.enterprise_auth, &auth_identity) {
+                let detail = format!(
+                    "synced index={} reloaded={} skipped={} records={}",
+                    out.index, out.reloaded, out.skipped, out.records
+                );
+                rt.audit_admin_sync(id, true, &detail, peer_ip).await;
+            }
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err(err) => {
+            let (code, msg) = match err {
+                sync::SyncError::Busy(m) => (StatusCode::CONFLICT, m),
+                sync::SyncError::NotConfigured(m) | sync::SyncError::Failed(m) => (StatusCode::BAD_REQUEST, m),
+            };
+            #[cfg(feature = "enterprise-auth")]
+            if let (Some(rt), Some(id)) = (&st.enterprise_auth, &auth_identity) {
+                rt.audit_admin_sync(id, false, &msg, peer_ip).await;
+            }
+            (code, Json(json!({ "error": msg }))).into_response()
+        }
+    }
 }
 
 async fn handle_mcp(State(st): State<ServiceState>, body: String) -> impl IntoResponse {
@@ -1430,9 +2236,29 @@ async fn handle_mcp(State(st): State<ServiceState>, body: String) -> impl IntoRe
                 .into_response();
         }
     };
-    let resp_opt = match run_blocking(&st, move |idx| mcp::handle_mcp_request(&idx, &req)).await {
+    let Ok(permit) = Arc::clone(&st.semaphore).acquire_owned().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "server shutting down" }))).into_response();
+    };
+    let st_c = st.clone();
+    let resp_opt = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mcp::handle_mcp_request_multi(&req, |opt_name| match opt_name {
+            None => st_c.default_slot().map(|s| s.active_index()).ok_or_else(|| "no default index loaded".to_string()),
+            Some(name) => {
+                if !is_valid_index_name(name) {
+                    return Err("invalid index name: must match ^[a-z0-9][a-z0-9_-]{0,63}$".to_string());
+                }
+                st_c.indexes.get(name).map(|s| s.active_index()).ok_or_else(|| format!("index '{name}' not found"))
+            }
+        })
+    })
+    .await
+    {
         Ok(v) => v,
-        Err(err_resp) => return err_resp,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("worker error: {e}") })))
+                .into_response();
+        }
     };
     match resp_opt {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -1440,161 +2266,378 @@ async fn handle_mcp(State(st): State<ServiceState>, body: String) -> impl IntoRe
     }
 }
 
+/// Return the machine-readable `OpenAPI` 3.1.0 specification served by `GET /openapi.json`.
+#[must_use]
 #[expect(clippy::too_many_lines, reason = "OpenAPI 3.1.0 JSON schema enumerates all rmatchd HTTP endpoints")]
-fn openapi_spec() -> Value {
+pub fn openapi_spec() -> Value {
     let bearer_sec = json!([{ "bearerAuth": [] }]);
+    let name_param = json!({
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+        "description": "Named RMATCH01 index identifier"
+    });
+    let match_body = json!({
+        "required": true,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["record"],
+                    "properties": {
+                        "record": { "type": "object", "additionalProperties": true },
+                        "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
+                        "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+                        "group_by_cluster": { "type": "boolean", "default": false }
+                    }
+                }
+            }
+        }
+    });
+    let match_batch_body = json!({
+        "required": true,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["records"],
+                    "properties": {
+                        "records": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+                        "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
+                        "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+                        "group_by_cluster": { "type": "boolean", "default": false }
+                    }
+                }
+            }
+        }
+    });
+    let explain_body = json!({
+        "required": true,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "left_id": { "type": "string" },
+                        "right_id": { "type": "string" },
+                        "record_a": { "type": "object", "additionalProperties": true },
+                        "record_b": { "type": "object", "additionalProperties": true }
+                    }
+                }
+            }
+        }
+    });
+    let reload_body = json!({
+        "required": false,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } }
+                }
+            }
+        }
+    });
+    let sync_body = json!({
+        "required": false,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": { "manifest_url": { "type": "string" } }
+                }
+            }
+        }
+    });
+    let entity_id_param = json!({
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" },
+        "description": "Record key or numeric record_id"
+    });
+    let cluster_id_param = json!({
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "integer", "minimum": 0 },
+        "description": "Numeric cluster_id"
+    });
+    let clusters_query_params = json!([
+        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 } },
+        { "name": "min_size", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 2 } }
+    ]);
+    let named_clusters_params = json!([
+        name_param,
+        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 } },
+        { "name": "min_size", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 2 } }
+    ]);
+
+    let mut paths = serde_json::Map::new();
+    paths.insert(
+        "/healthz".into(),
+        json!({ "get": { "summary": "Liveness probe", "responses": { "200": { "description": "OK" } } } }),
+    );
+    paths.insert(
+        "/readyz".into(),
+        json!({ "get": { "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } }),
+    );
+    paths.insert(
+        "/metrics".into(),
+        json!({ "get": { "summary": "Prometheus text exposition metrics", "responses": { "200": { "description": "Prometheus metrics" } } } }),
+    );
+    paths.insert(
+        "/openapi.json".into(),
+        json!({ "get": { "summary": "OpenAPI 3.1 specification", "responses": { "200": { "description": "OpenAPI JSON" } } } }),
+    );
+    paths.insert(
+        "/v1/indexes".into(),
+        json!({
+            "get": {
+                "summary": "List configured named RMATCH01 indexes and sync status",
+                "security": bearer_sec,
+                "responses": { "200": { "description": "Index catalog" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/stats".into(),
+        json!({
+            "get": {
+                "summary": "Default index provenance, model, and cluster telemetry",
+                "security": bearer_sec,
+                "responses": { "200": { "description": "Stats JSON" }, "401": { "description": "Unauthorized" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/match".into(),
+        json!({
+            "post": {
+                "summary": "Real-time single-record match against default index",
+                "security": bearer_sec,
+                "requestBody": match_body,
+                "responses": { "200": { "description": "Match hits" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/match/batch".into(),
+        json!({
+            "post": {
+                "summary": "Parallel batch record matching against default index",
+                "security": bearer_sec,
+                "requestBody": match_batch_body,
+                "responses": { "200": { "description": "Batch match results" }, "400": { "description": "Bad request" }, "413": { "description": "Payload too large" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/explain".into(),
+        json!({
+            "post": {
+                "summary": "Fellegi-Sunter Waterfall explanation on default index",
+                "security": bearer_sec,
+                "requestBody": explain_body,
+                "responses": { "200": { "description": "MatchExplanation JSON" }, "400": { "description": "Bad request" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/entity/{id}".into(),
+        json!({
+            "get": {
+                "summary": "Fetch an indexed entity record and its cluster membership from default index",
+                "security": bearer_sec,
+                "parameters": [entity_id_param],
+                "responses": { "200": { "description": "EntityRecordView" }, "404": { "description": "Not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/cluster/{id}".into(),
+        json!({
+            "get": {
+                "summary": "Fetch all members and confidence for a resolved entity cluster from default index",
+                "security": bearer_sec,
+                "parameters": [cluster_id_param],
+                "responses": { "200": { "description": "ClusterView" }, "404": { "description": "Not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/clusters".into(),
+        json!({
+            "get": {
+                "summary": "List top resolved entity clusters by size on default index",
+                "security": bearer_sec,
+                "parameters": clusters_query_params,
+                "responses": { "200": { "description": "Cluster list" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/admin/reload".into(),
+        json!({
+            "post": {
+                "summary": "Atomically hot-reload the default RMATCH01 mmap index",
+                "security": bearer_sec,
+                "requestBody": reload_body,
+                "responses": { "200": { "description": "Reloaded" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "409": { "description": "Reload in progress" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/admin/sync".into(),
+        json!({
+            "get": {
+                "summary": "Inspect R2/S3 manifest sync status for default index",
+                "security": bearer_sec,
+                "responses": { "200": { "description": "SyncStatus JSON" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" } }
+            },
+            "post": {
+                "summary": "Trigger verified SHA-256 + RMATCH01 manifest sync for default index",
+                "security": bearer_sec,
+                "requestBody": sync_body,
+                "responses": { "200": { "description": "SyncResultOut JSON" }, "400": { "description": "Invalid manifest or verification failed" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "409": { "description": "Sync in progress" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/stats".into(),
+        json!({
+            "get": {
+                "summary": "Named index provenance, model, and cluster telemetry",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "responses": { "200": { "description": "Stats JSON" }, "400": { "description": "Invalid index name" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/match".into(),
+        json!({
+            "post": {
+                "summary": "Real-time single-record match against named index",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "requestBody": match_body,
+                "responses": { "200": { "description": "Match hits" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/match/batch".into(),
+        json!({
+            "post": {
+                "summary": "Parallel batch record matching against named index",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "requestBody": match_batch_body,
+                "responses": { "200": { "description": "Batch match results" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" }, "413": { "description": "Payload too large" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/explain".into(),
+        json!({
+            "post": {
+                "summary": "Fellegi-Sunter Waterfall explanation on named index",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "requestBody": explain_body,
+                "responses": { "200": { "description": "MatchExplanation JSON" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/entity/{id}".into(),
+        json!({
+            "get": {
+                "summary": "Fetch an indexed entity record from named index",
+                "security": bearer_sec,
+                "parameters": [name_param, entity_id_param],
+                "responses": { "200": { "description": "EntityRecordView" }, "400": { "description": "Invalid index name" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/cluster/{id}".into(),
+        json!({
+            "get": {
+                "summary": "Fetch a resolved entity cluster from named index",
+                "security": bearer_sec,
+                "parameters": [name_param, cluster_id_param],
+                "responses": { "200": { "description": "ClusterView" }, "400": { "description": "Invalid index name" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/clusters".into(),
+        json!({
+            "get": {
+                "summary": "List top resolved entity clusters on named index",
+                "security": bearer_sec,
+                "parameters": named_clusters_params,
+                "responses": { "200": { "description": "Cluster list" }, "400": { "description": "Invalid index name" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/admin/reload".into(),
+        json!({
+            "post": {
+                "summary": "Atomically hot-reload a named RMATCH01 mmap index",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "requestBody": reload_body,
+                "responses": { "200": { "description": "Reloaded" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" }, "409": { "description": "Reload in progress" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/indexes/{name}/admin/sync".into(),
+        json!({
+            "get": {
+                "summary": "Inspect R2/S3 manifest sync status for a named index",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "responses": { "200": { "description": "SyncStatus JSON" }, "400": { "description": "Invalid index name" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" } }
+            },
+            "post": {
+                "summary": "Trigger verified SHA-256 + RMATCH01 manifest sync for a named index",
+                "security": bearer_sec,
+                "parameters": [name_param],
+                "requestBody": sync_body,
+                "responses": { "200": { "description": "SyncResultOut JSON" }, "400": { "description": "Invalid manifest or verification failed" }, "401": { "description": "Unauthorized" }, "403": { "description": "Forbidden" }, "404": { "description": "Index not found" }, "409": { "description": "Sync in progress" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/mcp".into(),
+        json!({
+            "post": {
+                "summary": "Model Context Protocol (MCP 2025-03-26) JSON-RPC 2.0 endpoint",
+                "security": bearer_sec,
+                "responses": { "200": { "description": "JSON-RPC response" }, "202": { "description": "Notification accepted" } }
+            }
+        }),
+    );
+
     json!({
         "openapi": "3.1.0",
         "info": {
             "title": "rmatchd Real-Time Entity Resolution API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Zero-copy mmap RMATCH01 Fellegi-Sunter matching daemon with Waterfall explainability, batch matching, atomic hot-reload, Prometheus metrics, and MCP 2025-03-26."
+            "description": "Zero-copy mmap RMATCH01 multi-index Fellegi-Sunter matching daemon with Waterfall explainability, batch matching, atomic hot-reload, R2/S3 manifest sync, Prometheus metrics, and MCP 2025-03-26."
         },
         "components": {
             "securitySchemes": {
                 "bearerAuth": { "type": "http", "scheme": "bearer" }
             }
         },
-        "paths": {
-            "/healthz": { "get": { "summary": "Liveness probe", "responses": { "200": { "description": "OK" } } } },
-            "/readyz": { "get": { "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
-            "/metrics": { "get": { "summary": "Prometheus text exposition metrics", "responses": { "200": { "description": "Prometheus metrics" } } } },
-            "/openapi.json": { "get": { "summary": "OpenAPI 3.1 specification", "responses": { "200": { "description": "OpenAPI JSON" } } } },
-            "/v1/stats": {
-                "get": {
-                    "summary": "Index provenance, model, and cluster telemetry",
-                    "security": bearer_sec,
-                    "responses": { "200": { "description": "Stats JSON" }, "401": { "description": "Unauthorized" } }
-                }
-            },
-            "/v1/match": {
-                "post": {
-                    "summary": "Real-time single-record match with Waterfall explainability and optional group_by_cluster",
-                    "security": bearer_sec,
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["record"],
-                                    "properties": {
-                                        "record": { "type": "object", "additionalProperties": true },
-                                        "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
-                                        "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
-                                        "group_by_cluster": { "type": "boolean", "default": false }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "responses": { "200": { "description": "Match hits" }, "400": { "description": "Bad request" }, "401": { "description": "Unauthorized" } }
-                }
-            },
-            "/v1/match/batch": {
-                "post": {
-                    "summary": "Parallel batch record matching over up to max_batch_size records",
-                    "security": bearer_sec,
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["records"],
-                                    "properties": {
-                                        "records": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
-                                        "top_k": { "type": "integer", "minimum": 0, "maximum": 200, "default": 10 },
-                                        "min_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
-                                        "group_by_cluster": { "type": "boolean", "default": false }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "responses": { "200": { "description": "Batch match results" }, "400": { "description": "Bad request" }, "413": { "description": "Payload too large" } }
-                }
-            },
-            "/v1/explain": {
-                "post": {
-                    "summary": "Fellegi-Sunter Waterfall explanation for two indexed record IDs or two inline records",
-                    "security": bearer_sec,
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "left_id": { "type": "string" },
-                                        "right_id": { "type": "string" },
-                                        "record_a": { "type": "object", "additionalProperties": true },
-                                        "record_b": { "type": "object", "additionalProperties": true }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "responses": { "200": { "description": "MatchExplanation JSON" }, "400": { "description": "Bad request" } }
-                }
-            },
-            "/v1/entity/{id}": {
-                "get": {
-                    "summary": "Fetch an indexed entity record and its cluster membership",
-                    "security": bearer_sec,
-                    "parameters": [
-                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Record key or numeric record_id" }
-                    ],
-                    "responses": { "200": { "description": "EntityRecordView" }, "404": { "description": "Not found" } }
-                }
-            },
-            "/v1/cluster/{id}": {
-                "get": {
-                    "summary": "Fetch all members and confidence for a resolved entity cluster",
-                    "security": bearer_sec,
-                    "parameters": [
-                        { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 0 }, "description": "Numeric cluster_id" }
-                    ],
-                    "responses": { "200": { "description": "ClusterView" }, "404": { "description": "Not found" } }
-                }
-            },
-            "/v1/clusters": {
-                "get": {
-                    "summary": "List top resolved entity clusters by size",
-                    "security": bearer_sec,
-                    "parameters": [
-                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 } },
-                        { "name": "min_size", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 2 } }
-                    ],
-                    "responses": { "200": { "description": "Cluster list" } }
-                }
-            },
-            "/admin/reload": {
-                "post": {
-                    "summary": "Atomically hot-reload the underlying RMATCH01 mmap index",
-                    "security": bearer_sec,
-                    "requestBody": {
-                        "required": false,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "properties": { "path": { "type": "string" } }
-                                }
-                            }
-                        }
-                    },
-                    "responses": { "200": { "description": "Reloaded" }, "403": { "description": "Path disallowed" } }
-                }
-            },
-            "/mcp": {
-                "post": {
-                    "summary": "Model Context Protocol (MCP 2025-03-26) JSON-RPC 2.0 endpoint",
-                    "security": bearer_sec,
-                    "responses": { "200": { "description": "JSON-RPC response" }, "202": { "description": "Notification accepted" } }
-                }
-            }
-        }
+        "paths": Value::Object(paths)
     })
 }
 
@@ -2025,24 +3068,12 @@ mod tests {
         bare_server.abort();
 
         // 4. 409 Conflict when reload_in_progress is already true
-        let state = ServiceState {
-            index: Arc::new(RwLock::new(Arc::clone(&idx))),
-            index_path: Arc::new(RwLock::new(None)),
-            snapshot_dir: Some(canon_cwd),
-            verify_mode: VerifyMode::Structural,
-            warm_mode: WarmMode::None,
-            api_key: None,
-            admin_api_key: None,
-            public_metrics: false,
-            allowed_origins: Arc::new(Vec::new()),
-            max_batch_size: 100,
-            semaphore: Arc::new(Semaphore::new(4)),
-            batch_pool: Arc::new(BatchWorkerPool::new(2).unwrap()),
-            reload_in_progress: Arc::new(AtomicBool::new(true)),
-            metrics: Arc::new(ServiceMetrics::default()),
-            #[cfg(feature = "enterprise-auth")]
-            enterprise_auth: None,
-        };
+        let (_, state) = try_build_service(
+            Arc::clone(&idx),
+            ServiceOptions { snapshot_dir: Some(canon_cwd), warm_mode: WarmMode::None, ..ServiceOptions::default() },
+        )
+        .unwrap();
+        assert!(state.default_slot().unwrap().try_begin_reload());
         let conflict_resp =
             handle_admin_reload(State(state), axum::http::Extensions::new(), "{}".to_string()).await.into_response();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
@@ -2177,27 +3208,22 @@ mod tests {
         let model = ModelSpec::default_person_kz();
         let res = run_resolution(&table, &model, &RunOptions::default()).unwrap();
         let idx = Arc::new(RmatchIndex::build("dbg_test", &table, &model, &res.clusters, res.blocking_stats));
-        let state = ServiceState {
-            index: Arc::new(RwLock::new(Arc::clone(&idx))),
-            index_path: Arc::new(RwLock::new(None)),
-            snapshot_dir: None,
-            verify_mode: VerifyMode::Structural,
-            warm_mode: WarmMode::None,
-            api_key: Some(Arc::from("state-read-secret")),
-            admin_api_key: Some(Arc::from("state-admin-secret")),
-            public_metrics: false,
-            allowed_origins: Arc::new(Vec::new()),
-            max_batch_size: 100,
-            semaphore: Arc::new(Semaphore::new(2)),
-            batch_pool: Arc::new(BatchWorkerPool::inline()),
-            reload_in_progress: Arc::new(AtomicBool::new(false)),
-            metrics: Arc::new(ServiceMetrics::default()),
-            #[cfg(feature = "enterprise-auth")]
-            enterprise_auth: None,
-        };
+        let (_, state) = try_build_service(
+            Arc::clone(&idx),
+            ServiceOptions {
+                api_key: Some("state-read-secret".to_string()),
+                admin_api_key: Some("state-admin-secret".to_string()),
+                manifest_url: Some("https://user:pw@r2.example.com/m.json?sig=topsecret".to_string()),
+                warm_mode: WarmMode::None,
+                ..ServiceOptions::default()
+            },
+        )
+        .unwrap();
         let state_dbg = format!("{state:?}");
         assert!(!state_dbg.contains("state-read-secret"), "ServiceState Debug leaked api_key: {state_dbg}");
         assert!(!state_dbg.contains("state-admin-secret"), "ServiceState Debug leaked admin_api_key: {state_dbg}");
+        assert!(!state_dbg.contains("topsecret"), "ServiceState Debug leaked manifest_url query token: {state_dbg}");
+        assert!(!state_dbg.contains("user:pw"), "ServiceState Debug leaked manifest_url userinfo: {state_dbg}");
         assert!(state_dbg.contains("api_key: Some(\"[redacted]\")"), "unexpected Debug format: {state_dbg}");
 
         // BatchWorkerPool::new(1) stays inline with zero idle OS threads and still serves >=16 record batches

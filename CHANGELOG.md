@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-30
+
+### Added
+- **Multi-index routing & R2/S3 `/admin/sync` in `rmatchd` (`rmatch-service`)**:
+  - Added multi-index namespace `GET /v1/indexes` and `/v1/indexes/{name}/...` (`stats`, `match`, `match/batch`, `explain`, `entity/{id}`, `cluster/{id}`, `clusters`, `admin/reload`, `admin/sync`) with strict `{name}` validation (`^[a-z0-9][a-z0-9_-]{0,63}$`) and optional `index` parameter in MCP `tools/call`, while keeping all existing single-index `/v1/*` and `/admin/*` routes 100% backward-compatible.
+  - Added verified R2/S3/HTTPS `manifest.json` sync puller (`GET`/`POST /admin/sync`, `GET`/`POST /v1/indexes/{name}/admin/sync`, plus optional periodic background watchers) enforcing HTTPS-only by default, DNS-pinned SSRF protection (`SsrfSafeDnsResolver` + literal-IP checks), `SSL_CERT_FILE` / `sync_ca_cert_file` custom CA bundles, pre-read & streaming download/gzip-bomb size caps, constant-time SHA-256 verification without digest-oracle leaks, full `RMATCH01` CRC32C verification BEFORE atomic rename/swap, RAII `TempFileGuard` cleanup, `409 Conflict` concurrency serialization, and `admin` scope/RBAC + CEF audit enforcement.
+- **Privacy-Preserving Record Linkage (`rmatch_core::pprl`)**:
+  - Added `#![forbid(unsafe_code)]` PPRL normalizer (`PprlKey` with versioned `key_id`, `ZeroizeOnDrop`, and redacted `Debug`; deterministic domain-separated HMAC-SHA256 `PprlHmacToken`; salted character q-gram `BloomFilter` with checked `(m_bits, k_hashes, q_gram_len)` bounds, `u128` Kirsch-Mitzenmacher double-hashing, UTF-8 char-boundary safety on KK/RU text, Dice/Jaccard similarity, composite CLK encoding, and `PprlNormalizer`).
+- **Active-learning review export (`rmatch export-review` in `rmatch-cli`)**:
+  - Added `rmatch export-review` exporting borderline `POSSIBLE_MATCH` pairs ranked by active-learning uncertainty (`uncertainty` / `desc` / `asc`) with full Fellegi-Sunter Waterfall breakdowns in JSONL or CSV (with CSV Formula Injection neutralization, anti-symlink checks, and RAII atomic writes) ready for Steward labeling and `rmatch train --labels`.
+- **`v1.0.0` Compatibility & Contract Freeze (`docs/compatibility-v1.md`)**:
+  - Published [v1.0 Compatibility & SemVer Freeze Policy](docs/compatibility-v1.md) and added automated freeze suites (`rmatch-core/tests/v1_contract_freeze.rs`, `rmatch-ffi/tests/abi_v1_freeze.rs`, `rmatch-service/tests/contract_v1_freeze.rs`) pinning `RMATCH01` wire format + all 33 section IDs, all 24 C-ABI v1 symbols, `/v1/` OpenAPI 3.1 endpoints, and all 7 MCP tools.
+
+### Changed
+- **Auth dependency sync (`rmatch-service --features enterprise-auth`)**: upgraded `unbatch-auth` compatibility to `v0.3.0`.
+- **Hardening & Packaging**: enabled `#![forbid(unsafe_code)]` across `rmatch-service` and `rmatch-cli`, and bumped workspace, `rmatch-py`, `pyproject.toml`, and documentation to `1.0.0`.
+
 ## [0.2.2] - 2026-12-24
 
 ### Security
