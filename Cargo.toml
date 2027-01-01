@@ -56,7 +56,3 @@ await_holding_lock = "warn"
 large_futures = "warn"
 allow_attributes = "deny"
 allow_attributes_without_reason = "warn"
-
-# Local override until `unbatch-auth` v0.3.0 is tagged and pushed to GitHub.
-[patch."https://github.com/unbatch/unbatch-auth"]
-unbatch-auth = { path = "../unbatch-auth/crates/unbatch-auth" }
